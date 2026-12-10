@@ -839,7 +839,7 @@
     $('btn-launch-game').title = lockedElsewhere ? '다른 실행기 창에서 이미 실행 중입니다' : '';
     for (const lockBtnId of [
       'btn-import-backup',
-      'btn-import-legacy',
+      'btn-browser-import-now',
       'btn-clear-storage',
       'btn-replace-html',
       'btn-remove-with-data',
@@ -851,6 +851,8 @@
         b.title = lockedElsewhere ? '다른 창에서 실행 중에는 변경할 수 없습니다' : '';
       }
     }
+    const browserTargetEl = $('browser-tools-target-game');
+    if (browserTargetEl) browserTargetEl.textContent = g.name;
     const resetIconBtn = $('btn-reset-icon');
     if (resetIconBtn) {
       resetIconBtn.disabled = !g.hasCustomIcon;
@@ -1862,12 +1864,12 @@
           }]
         : []),
       {
-        label: '브라우저 세이브 도구 열기',
+        label: '브라우저 세이브 이어하기',
         sub: '도구',
         icon: null,
         action: () => {
           closeAllModals();
-          $('modal-browser-tools').classList.remove('hidden');
+          openBrowserToolsModal();
         },
       },
       {
@@ -2201,6 +2203,23 @@
     mcpStatus = await invoke('app_mcp_status');
     renderMcpUi();
     return mcpStatus;
+  }
+
+  function openBrowserToolsModal() {
+    const g = selectedGame();
+    const targetEl = $('browser-tools-target-game');
+    if (targetEl) targetEl.textContent = g ? g.name : '선택된 게임 없음';
+    const importBtn = $('btn-browser-import-now');
+    if (importBtn) {
+      const lockedElsewhere = !!g?.runningElsewhere;
+      importBtn.disabled = !g || lockedElsewhere;
+      importBtn.title = !g
+        ? '백업을 불러올 게임을 먼저 선택해 주세요'
+        : lockedElsewhere
+          ? '다른 창에서 실행 중에는 변경할 수 없습니다'
+          : '';
+    }
+    $('modal-browser-tools').classList.remove('hidden');
   }
 
   async function openAppSettingsModal() {
@@ -2538,21 +2557,10 @@
       if (raw) await importBackup(raw, { interactive: true, skipUnresolvedMarkers: true });
     });
 
-    action('btn-import-legacy', async () => {
-      if (!info?.activeGameId) throw new Error('세이브를 가져올 게임을 선택해 주세요.');
-      if (bridge.frame) await returnToLauncher();
-      overlay('기존 세이브 DB를 읽고 검증하는 중...');
-      try {
-        const result = await invoke('app_import_legacy');
-        if (!result.cancelled) {
-          await refresh();
-          await createSession();
-          render();
-          toast(`${result.imported}개 항목을 가져왔습니다. (기존 ${result.skipped}개 유지)`);
-        }
-      } finally {
-        overlay(null);
-      }
+    action('btn-browser-import-now', () => {
+      if (!info?.activeGameId) throw new Error('백업을 불러올 게임을 먼저 선택해 주세요.');
+      $('modal-browser-tools').classList.add('hidden');
+      $('fallback-backup-input').click();
     });
 
     action('btn-dup-goto', async () => {
@@ -3021,7 +3029,7 @@
       }
     });
 
-    action('btn-open-browser-tools', () => $('modal-browser-tools').classList.remove('hidden'));
+    action('btn-open-browser-tools', openBrowserToolsModal);
     action('btn-open-guide', () => $('modal-guide').classList.remove('hidden'));
     action('btn-close-guide', dismissGuideModal);
     action('btn-close-guide-x', dismissGuideModal);
