@@ -1,0 +1,55 @@
+[package]
+name = "nll-launcher"
+version = "0.10.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "nll_launcher_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "nll-launcher"
+path = "src/main.rs"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+launcher-storage = { path = "../crates/launcher-storage", default-features = false, features = ["sqlite-backend"] }
+tauri = { version = "=2.12.4", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+percent-encoding = "2"
+mime_guess = "2"
+tempfile = "3"
+base64 = "0.23"
+fips204 = { version = "0.5.0", default-features = false, features = ["ml-dsa-87"] }
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding"] }
+sha2 = "0.11"
+semver = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "system-proxy"] }
+futures-util = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+
+[dev-dependencies]
+rusqlite = { version = "=0.40.2", features = ["bundled", "cache"] }
+fips204 = { version = "0.5.0", default-features = false, features = ["default-rng", "ml-dsa-87"] }
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "getrandom"] }
+getrandom = "0.4"
+
+[build-dependencies]
+tauri-build = "2"
+
+[profile.release]
+debug = 0
+strip = "debuginfo"
+incremental = false

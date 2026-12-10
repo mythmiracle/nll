@@ -27,6 +27,8 @@ async function test() {
   }
   console.log('PASS shared C#/Python vectors include UTF-8 characters split across chunks and isolated UTF-16 surrogates');
   const original = text(4*1024*1024), first = await codec.encode(original);
+  assert.equal(first.manifest.root, '31b67c0fa7f90741844222314686dedea0ad2ae64672ef7f7bc1afa46c91d39c', 'optimized encoding retains the existing v22 chunk boundaries and hashes');
+  assert.equal((await codec.encode(original, { average: 100000 })).manifest.root, '90076c9f5a8df18e0dff21e0698b43da21346d61d1affa7ca1a376db0b558a7c', 'non-power-of-two chunk settings retain the full legacy rolling hash');
   for (const changed of [original+'new event', 'prefix'+original, original.slice(1024), original.slice(0,1000000)+'changed'+original.slice(1000007)]) {
     const encoded = await codec.encode(changed);
     const newBytes = [...encoded.buffers].filter(([h])=>!first.buffers.has(h)).reduce((n,[h,b])=>n+b.length,0);

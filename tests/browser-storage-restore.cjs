@@ -22,13 +22,14 @@ class Storage {
 
 function test(name, body) { body(); console.log('PASS ' + name); }
 function unchanged(storage, before) { assert.deepEqual([...storage.values].sort(), [...before].sort()); }
+const v2Json = obj => JSON.stringify({ __nllBackupVersion: 2, localStorage: obj, sessionStorage: {}, indexedDB: [] });
 
 test('production launcher export round-trips raw packed slots, Unicode and empty strings', () => {
   const { bridge } = makeBridge(path.join(__dirname, '../.tmp/save-recovery'));
-  const values = { 'tavern-game': '{"test":true}', 'tavern-slot-0': '\u0002wwlz1\u0000\ud800한글😀\ufeff', settings: '{"enabled":true}', empty: '' };
+  const values = { 'save-main': '{"test":true}', 'save-slot-0': '\u0002wwlz1\u0000\ud800한글😀\ufeff', settings: '{"enabled":true}', empty: '' };
   bridge.memory = new Map(Object.entries(values));
   bridge._metadataOnly = false;
-  const backup = '\ufeff' + JSON.stringify(bridge.exportDump());
+  const backup = '\ufeff' + v2Json(bridge.exportDump());
   const storage = new Storage({ unrelated: 'keep' });
   const result = restore.restoreEntries(storage, restore.parseBackup(backup));
   assert.equal(result.count, 4);
@@ -36,12 +37,12 @@ test('production launcher export round-trips raw packed slots, Unicode and empty
   assert.equal(storage.getItem('unrelated'), 'keep');
 });
 
-test('special object keys are data and malformed backups never write', () => {
-  const data = restore.parseBackup('{"__proto__":"raw","constructor":"config"}');
+test('special object keys are data, v1 backups are rejected, and malformed backups never write', () => {
+  const data = restore.parseBackup('{"__nllBackupVersion":2,"localStorage":{"__proto__":"raw","constructor":"config"}}');
   const storage = new Storage();
   restore.restoreEntries(storage, data);
   assert.equal(storage.getItem('__proto__'), 'raw');
-  for (const bad of ['[]', 'null', '1', '{}', '{"key":{}}', '{"key":null}', '{"key":42}', 'invalid']) {
+  for (const bad of ['[]', 'null', '1', '{}', '{"legacy":"v1"}', '{"__nllBackupVersion":1,"localStorage":{"a":"b"}}', '{"__nllBackupVersion":2,"localStorage":{"key":{}}}', '{"__nllBackupVersion":2,"localStorage":{"key":null}}', '{"__nllBackupVersion":2,"localStorage":{"key":42}}', 'invalid']) {
     assert.throws(() => restore.restoreEntries(storage, bad));
   }
   assert.equal(storage.writes.length, 2);
@@ -151,7 +152,7 @@ function pageFixture(mode = 'command') {
 async function testPage() {
   const direct = pageFixture('extractor');
   assert.equal(direct.find('#btn-restore-storage').disabled, true);
-  direct.find('#file-upload-input').files = [{ name: 'synthetic-backup.json', text: async () => JSON.stringify({ 'tavern-slot-0': '\u0002wwlz1\ud800한글', skip: 'not selected' }) }];
+  direct.find('#file-upload-input').files = [{ name: 'synthetic-backup.json', text: async () => v2Json({ 'save-slot-0': '\u0002wwlz1\ud800한글', skip: 'not selected' }) }];
   await direct.find('#file-upload-input').fire('change');
   assert.equal(direct.native.writes.length, 0, 'opening a file must not modify storage');
   assert.equal(direct.find('#btn-restore-storage').disabled, false);
@@ -159,7 +160,7 @@ async function testPage() {
   skipped.checked = false;
   await skipped.fire('change');
   await direct.find('#btn-restore-storage').fire('click');
-  assert.equal(direct.native.getItem('tavern-slot-0'), '\u0002wwlz1\ud800한글');
+  assert.equal(direct.native.getItem('save-slot-0'), '\u0002wwlz1\ud800한글');
   assert.equal(direct.native.getItem('skip'), null);
   assert.equal(direct.native.getItem('unrelated'), 'keep');
   assert.equal(direct.reloaded(), 0, 'the backup tool should stay open after direct restoration');
@@ -174,7 +175,7 @@ async function testPage() {
   const directFailure = pageFixture('extractor');
   directFailure.native.limit = 1;
   const directBefore = new Map(directFailure.native.values);
-  directFailure.find('#file-upload-input').files = [{ name: 'quota-test.json', text: async () => '{"save":"too large"}' }];
+  directFailure.find('#file-upload-input').files = [{ name: 'quota-test.json', text: async () => v2Json({ save: 'too large' }) }];
   await directFailure.find('#file-upload-input').fire('change');
   await directFailure.find('#btn-restore-storage').fire('click');
   unchanged(directFailure.native, directBefore);
@@ -186,20 +187,20 @@ async function testPage() {
 
   const directCancel = pageFixture('extractor');
   directCancel.context.confirm = () => false;
-  directCancel.find('#file-upload-input').files = [{ name: 'cancel-test.json', text: async () => '{"save":"value"}' }];
+  directCancel.find('#file-upload-input').files = [{ name: 'cancel-test.json', text: async () => v2Json({ save: 'value' }) }];
   await directCancel.find('#file-upload-input').fire('change');
   await directCancel.find('#btn-restore-storage').fire('click');
   assert.equal(directCancel.native.writes.length, 0);
   assert.match(directCancel.find('#restore-result').textContent, /복원을 취소했습니다/);
-  directCancel.find('#file-upload-input').files = [{ name: 'invalid.json', text: async () => '{"save":null}' }];
+  directCancel.find('#file-upload-input').files = [{ name: 'legacy-v1.json', text: async () => '{"save":"v1-rejected"}' }];
   await directCancel.find('#file-upload-input').fire('change');
-  assert.equal(directCancel.find('#btn-restore-storage').disabled, true, 'an invalid new file must not restore the previous file');
+  assert.equal(directCancel.find('#btn-restore-storage').disabled, true, 'v1 backups must be rejected and disable restoration');
   assert.equal(directCancel.find('#restore-result').hidden, true, 'opening a new file must clear the prior restore result');
-  console.log('PASS extractor UI cancellation makes no writes and an invalid backup disables restoration');
+  console.log('PASS extractor UI cancellation makes no writes and a v1/invalid backup disables restoration');
 
   const insideApp = pageFixture('extractor');
   insideApp.context.NL_APPID = 'test.launcher';
-  insideApp.find('#file-upload-input').files = [{ name: 'test.json', text: async () => '{"save":"value"}' }];
+  insideApp.find('#file-upload-input').files = [{ name: 'test.json', text: async () => v2Json({ save: 'value' }) }];
   await insideApp.find('#file-upload-input').fire('change');
   await insideApp.find('#btn-restore-storage').fire('click');
   assert.equal(insideApp.native.writes.length, 0);
@@ -207,13 +208,13 @@ async function testPage() {
   console.log('PASS extractor direct restoration rejects an embedded desktop app window');
 
   const page = pageFixture();
-  page.find('#file').files = [{ text: async () => JSON.stringify({ 'tavern-slot-0': '\u0002wwlz1\ud800한글', skip: 'untouched' }) }];
+  page.find('#file').files = [{ text: async () => v2Json({ 'save-slot-0': '\u0002wwlz1\ud800한글', skip: 'untouched' }) }];
   await page.find('#file').fire('change');
   const rows = page.find('#keys').children;
   rows[1].children[0].checked = false;
   await rows[1].children[0].fire('change');
   await page.find('#restore').fire('click');
-  assert.equal(Storage.prototype.getItem.call(page.native, 'tavern-slot-0'), '\u0002wwlz1\ud800한글');
+  assert.equal(Storage.prototype.getItem.call(page.native, 'save-slot-0'), '\u0002wwlz1\ud800한글');
   assert.equal(Storage.prototype.getItem.call(page.native, 'skip'), null);
   assert.equal(Storage.prototype.getItem.call(page.native, 'unrelated'), 'keep');
   assert.equal(page.reloaded(), 1);
@@ -224,7 +225,7 @@ async function testPage() {
   const failed = pageFixture();
   failed.native.limit = 1;
   const before = new Map(failed.native.values);
-  failed.find('#file').files = [{ text: async () => '{"key":"too large"}' }];
+  failed.find('#file').files = [{ text: async () => v2Json({ key: 'too large' }) }];
   await failed.find('#file').fire('change');
   await failed.find('#restore').fire('click');
   unchanged(failed.native, before);
@@ -233,7 +234,7 @@ async function testPage() {
   console.log('PASS copied command displays quota failure without reloading or changing existing saves');
 
   const cancelled = pageFixture(); cancelled.context.confirm = () => false;
-  cancelled.find('#file').files = [{ text: async () => '{"key":"value"}' }];
+  cancelled.find('#file').files = [{ text: async () => v2Json({ key: 'value' }) }];
   await cancelled.find('#file').fire('change');
   await cancelled.find('#restore').fire('click');
   assert.equal(cancelled.frames.length, 0);

@@ -1,0 +1,872 @@
+<!doctype html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NLL 실행기</title>
+  <link rel="stylesheet" href="vendor/launcher.css" />
+  <link rel="stylesheet" href="app.css" />
+  <script src="vendor/codec.js" defer></script>
+  <script src="vendor/worker.js" defer></script>
+  <script src="vendor/storage-session.js" defer></script>
+  <script src="vendor/tauri-storage-backend.js" defer></script>
+  <script src="vendor/game-compat.js" defer></script>
+  <script src="vendor/browser-storage-restore.js" defer></script>
+  <script src="vendor/storage-bundle.js" defer></script>
+  <script src="game-integration.js" defer></script>
+  <script src="mcp-agent.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body class="min-h-screen flex flex-col antialiased selection:bg-[#5e6ad2]/40">
+
+  <!-- 작업 중 / 종료 검증 오버레이 -->
+  <div id="__neu-saving-backdrop" role="dialog" aria-live="assertive" style="position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483647;background:rgba(8,9,10,0.84);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;user-select:none;pointer-events:all;">
+    <div class="modal-card px-7 py-6 flex flex-col items-center gap-3.5 min-w-[300px] max-w-[90vw] text-center">
+      <svg id="__neu-saving-spinner" viewBox="0 0 50 50" style="width:40px;height:40px;">
+        <circle cx="25" cy="25" r="20" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="4"></circle>
+        <circle cx="25" cy="25" r="20" fill="none" stroke="#5e6ad2" stroke-width="4" stroke-linecap="round" stroke-dasharray="85 45"></circle>
+      </svg>
+      <div id="__neu-saving-title" class="text-sm font-semibold" style="color: var(--text-primary);">저장된 데이터를 불러오는 중...</div>
+      <div id="__neu-saving-sub" class="text-xs leading-relaxed max-w-xs" style="color: var(--text-secondary);">잠시만 기다려 주세요.</div>
+    </div>
+  </div>
+
+  <!-- 메인 앱 셸 -->
+  <div id="launcher-main-container" style="display:none;" class="min-h-screen flex flex-col">
+
+    <!-- 최상단 44px Linear 타이틀바 -->
+    <header class="h-11 shrink-0 px-3 sm:px-4 hairline-b flex items-center justify-between gap-2" style="background: var(--bg-sidebar);">
+      <div class="flex items-center gap-2 min-w-0">
+        <div id="brand-debug-trigger" class="flex items-center gap-2 cursor-pointer select-none shrink-0" title="NLL 실행기">
+          <div class="w-6 h-6 shrink-0 rounded-[6px] overflow-hidden hairline">
+            <img src="vendor/nll-icon.png" alt="NLL" class="w-full h-full object-cover block" />
+          </div>
+          <span class="font-semibold tracking-tight text-xs sm:text-[13px]">NLL</span>
+        </div>
+
+        <div class="flex items-center gap-1.5 min-w-0 text-xs sm:text-[13px]">
+          <span style="color: var(--text-muted);">/</span>
+          <span id="header-breadcrumb" class="truncate font-medium" style="color: var(--text-secondary);">라이브러리</span>
+        </div>
+
+        <span id="sqlite-status-pill" class="hidden sm:inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded-full text-xs" style="background: var(--ok-soft); color: var(--ok);">
+          <span id="sqlite-status-dot" class="w-1.5 h-1.5 rounded-full" style="background: var(--ok);"></span>
+          <span id="sqlite-status-badge">저장됨</span>
+        </span>
+
+        <span id="header-debug-badge" class="hidden items-center gap-1 px-2 py-0.5 rounded-full text-xs font-mono font-semibold" style="background: var(--warn-soft); color: var(--warn);">
+          DEBUG
+        </span>
+        <button id="header-mcp-badge" type="button" class="hidden items-center gap-1 px-2 py-0.5 rounded-full text-xs font-mono font-semibold" style="background: rgba(34,211,238,0.14); color: #22d3ee;" title="MCP 서버 설정·상태 열기">
+          MCP
+        </button>
+        <button id="header-update-badge" type="button" class="hidden items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium" style="background: var(--accent-soft); color: var(--accent);" title="새 실행기 버전 확인 및 업데이트">
+          업데이트
+        </button>
+      </div>
+
+      <div class="flex items-center gap-1 shrink-0">
+        <button id="btn-cmdk" type="button" class="btn-linear-ghost h-7 px-2 rounded-md text-xs flex items-center gap-1.5" title="커맨드 팔레트 (Ctrl+K)">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14" stroke-linecap="round"/></svg>
+          <span class="hidden sm:inline">빠른 이동</span>
+          <span class="kbd">⌘K</span>
+        </button>
+
+        <button id="btn-open-browser-tools" type="button" class="btn-linear-ghost h-7 px-2 rounded-md text-xs flex items-center gap-1.5" title="브라우저 세이브 도구">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="6"/><path d="M2.5 8h11M8 2c1.8 1.8 1.8 10.2 0 12M8 2c-1.8 1.8-1.8 10.2 0 12"/></svg>
+          <span class="hidden md:inline">브라우저 도구</span>
+        </button>
+
+        <button id="btn-toggle-theme" type="button" class="btn-linear-ghost h-7 w-7 rounded-md flex items-center justify-center" title="다크/라이트 테마 전환">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7z"/></svg>
+        </button>
+
+        <button id="btn-open-guide" type="button" class="btn-linear-ghost h-7 w-7 rounded-md flex items-center justify-center text-xs font-semibold" title="사용 가이드">?</button>
+
+        <button id="btn-app-settings" type="button" class="btn-linear-ghost h-7 px-2 rounded-md text-xs flex items-center gap-1.5" title="앱 설정 및 고급 기능">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke-linecap="round"/></svg>
+          <span class="hidden sm:inline">설정</span>
+        </button>
+
+        <div class="w-px h-4 mx-1" style="background: var(--border-subtle);"></div>
+
+        <button id="btn-exit-app" type="button" class="btn-linear-ghost h-7 px-2 rounded-md text-xs flex items-center gap-1.5" title="저장 확인 후 종료">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6M10.5 11L13.5 8l-3-3M13.5 8H6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="hidden sm:inline">종료</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 알림 배너 -->
+    <div id="status-banner" class="hidden mx-4 mt-3 px-3.5 py-2.5 rounded-lg hairline text-xs font-medium flex items-center justify-between gap-3" style="background: var(--bg-surface);">
+      <span id="status-banner-text" class="break-all"></span>
+      <button id="btn-close-banner" type="button" class="btn-linear-ghost px-2 py-0.5 rounded text-xs shrink-0">닫기</button>
+    </div>
+
+    <!-- 실행기 업데이트 배너 -->
+    <div id="update-banner" class="hidden mx-4 mt-2.5 px-3.5 py-2.5 rounded-lg hairline text-xs flex flex-wrap items-center justify-between gap-3" style="background: var(--accent-soft); border-color: rgba(94,106,210,0.4);">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class="w-2 h-2 rounded-full shrink-0" style="background: var(--accent);"></span>
+        <span id="update-banner-text" class="font-medium break-all" style="color: var(--text-primary);"></span>
+      </div>
+      <div class="flex items-center gap-1.5 shrink-0">
+        <button id="btn-update-banner-open" type="button" class="btn-linear-primary h-7 px-2.5 rounded-md text-xs font-medium">자세히 · 업데이트</button>
+        <button id="btn-update-banner-close" type="button" class="btn-linear-ghost h-7 px-2 rounded-md text-xs">닫기</button>
+      </div>
+    </div>
+
+    <!-- 메인 마스터-디테일 바디 -->
+    <div class="flex-1 flex flex-col md:flex-row min-h-0">
+
+      <!-- 좌측 Linear 사이드바 -->
+      <aside id="sidebar-panel" class="w-full md:w-64 lg:w-72 shrink-0 hairline-b md:border-b-0 md:hairline-r flex flex-col" style="background: var(--bg-sidebar);">
+        <div class="p-3 space-y-2 hairline-b">
+          <button id="btn-add-game" type="button" class="w-full btn-linear-secondary h-8 px-2.5 rounded-lg text-xs font-medium flex items-center justify-between">
+            <span class="flex items-center gap-1.5">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3.2v9.6M3.2 8h9.6" stroke-linecap="round"/></svg>
+              게임 추가
+            </span>
+            <span class="kbd">N</span>
+          </button>
+
+          <div class="relative">
+            <svg class="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" style="color: var(--text-muted);" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5" stroke-linecap="round"/></svg>
+            <input id="input-game-search" type="text" placeholder="게임 검색..." class="w-full h-8 pl-8 pr-7 rounded-lg text-xs focus:outline-none" style="background: var(--bg-app); border: 1px solid var(--border-subtle); color: var(--text-primary);" />
+            <span class="kbd absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none">/</span>
+          </div>
+        </div>
+
+        <div class="px-3.5 pt-3 pb-1.5 flex items-center justify-between text-xs" style="color: var(--text-muted);">
+          <span class="font-medium">내 게임</span>
+          <span id="sidebar-count" class="tabular-nums font-mono">0</span>
+        </div>
+
+        <div id="game-list" class="px-2 pb-3 space-y-0.5 flex-1 overflow-y-auto subtle-scroll"></div>
+
+        <!-- 디버그 전용 데이터 루트 -->
+        <div id="debug-root-footer" class="hidden px-3 py-2.5 hairline-t items-center justify-between gap-2 text-xs" style="background: var(--bg-surface);">
+          <div class="min-w-0">
+            <div style="color: var(--text-muted);" class="text-xs">데이터 루트</div>
+            <div id="storage-directory" class="font-mono text-xs truncate" style="color: var(--text-secondary);"></div>
+          </div>
+          <button id="btn-copy-root" type="button" class="btn-linear-ghost h-7 w-7 rounded-md flex items-center justify-center shrink-0" title="경로 복사">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M3 10.5V3.5A1.5 1.5 0 0 1 4.5 2h7" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+
+        <!-- 디버그 모드 스위치 (언락 시 표시) -->
+        <div id="debug-footer-bar" class="hidden px-3 py-2.5 hairline-t items-center justify-between gap-2 text-xs">
+          <div class="flex items-center gap-2 min-w-0">
+            <svg class="w-3.5 h-3.5 shrink-0" style="color: var(--text-muted);" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M5.5 5.5L3 8l2.5 2.5M10.5 5.5L13 8l-2.5 2.5M9 3.5l-2 9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span class="font-medium truncate" style="color: var(--text-secondary);">디버그 모드</span>
+          </div>
+          <button id="switch-debug-mode" type="button" role="switch" aria-checked="false" class="switch-track" data-on="false" title="개발자용 상세 정보 및 키 목록 표시">
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 우측 메인 상세 -->
+      <main id="detail-panel" class="flex-1 min-w-0 flex flex-col overflow-y-auto subtle-scroll">
+        <div class="md:hidden px-4 pt-3">
+          <button id="btn-mobile-back" type="button" class="btn-linear-secondary h-7 px-2.5 rounded-md text-xs font-medium">← 목록으로</button>
+        </div>
+
+        <!-- 빈 상태 -->
+        <div id="empty-state" class="hidden flex-1 flex flex-col items-center justify-center p-8 text-center space-y-3">
+          <div class="w-10 h-10 rounded-xl surface flex items-center justify-center" style="color: var(--text-secondary);">
+            <svg class="w-5 h-5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2.5 4.5a1 1 0 0 1 1-1h3l1.5 1.5h4.5a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-8z"/></svg>
+          </div>
+          <div class="space-y-1">
+            <h2 class="text-sm font-semibold">등록된 게임이 없습니다</h2>
+            <p class="text-xs max-w-sm" style="color: var(--text-secondary);">HTML 게임을 추가하면 각 게임마다 완전히 분리된 전용 세이브 공간이 만들어집니다.</p>
+          </div>
+          <button id="btn-empty-add" type="button" class="btn-linear-primary h-8 px-3.5 rounded-lg text-xs font-medium">게임 추가하기</button>
+        </div>
+
+        <!-- 선택 게임 상세 -->
+        <div id="selected-game-view" class="hidden w-full max-w-4xl mx-auto px-5 sm:px-8 py-6 space-y-6">
+
+          <!-- 히어로 -->
+          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+            <div class="flex items-start gap-3.5 min-w-0">
+              <div id="detail-favicon-wrap" title="클릭해 게임 아이콘 변경" class="w-11 h-11 rounded-[10px] shrink-0 overflow-hidden hairline flex items-center justify-center cursor-pointer hover:ring-2 hover:ring-[var(--accent)] transition" style="background: var(--bg-elevated);"></div>
+
+              <div class="min-w-0 space-y-1">
+                <div id="debug-hero-badges" class="hidden items-center gap-2 flex-wrap">
+                  <span id="detail-slot-id" class="font-mono text-xs px-1.5 py-0.5 rounded" style="background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-subtle);"></span>
+                  <span id="detail-file-badge" class="inline-flex items-center gap-1.5 text-xs px-2 py-0.5 rounded-full font-medium"></span>
+                </div>
+
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <h1 id="detail-title" class="text-lg sm:text-xl font-semibold tracking-tight truncate"></h1>
+                  <button id="btn-pin-game" type="button" class="btn-linear-ghost h-7 w-7 rounded-md flex items-center justify-center shrink-0" title="즐겨찾기 고정">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M8 1.8l1.9 3.8 4.2.6-3 3 .7 4.2L8 11.4l-3.8 2 .7-4.2-3-3 4.2-.6L8 1.8z" stroke-linejoin="round"/></svg>
+                  </button>
+                  <button id="btn-rename-game" type="button" class="btn-linear-ghost h-7 w-7 rounded-md flex items-center justify-center shrink-0" title="게임 이름 변경">
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M11.3 2.7a1.5 1.5 0 0 1 2.1 2.1L5.6 12.6l-3 .8.8-3 7.9-7.7z" stroke-linejoin="round"/></svg>
+                  </button>
+                  <span id="detail-auto-pill" class="hidden inline-flex items-center text-xs px-2 py-0.5 rounded-full font-medium shrink-0" style="background: var(--accent-soft); color: var(--accent);">자동 시작</span>
+                </div>
+
+                <p id="detail-user-summary" class="text-xs truncate"></p>
+                <div id="detail-note-row" class="flex items-center gap-1.5 min-w-0 text-xs" style="color: var(--text-muted);">
+                  <span id="detail-note-text" class="truncate">메모 없음</span>
+                  <button id="btn-edit-note" type="button" class="btn-linear-ghost px-1.5 h-5 rounded text-[11px] shrink-0" title="프로필 메모 편집">메모 편집</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2 shrink-0">
+              <button id="btn-launch-game" type="button" class="btn-linear-primary h-9 px-4 rounded-lg text-xs sm:text-[13px] font-medium flex items-center gap-2">
+                <svg class="w-3.5 h-3.5" viewBox="0 0 16 16" fill="currentColor"><path d="M4.2 2.8a.75.75 0 0 1 1.13-.64l8.2 5.2a.75.75 0 0 1 0 1.28l-8.2 5.2A.75.75 0 0 1 4.2 13.2V2.8z"/></svg>
+                <span>게임 실행</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- 디버그 전용 Properties 카드 -->
+          <section id="debug-properties-card" class="hidden surface rounded-xl divide-y" style="border-color: var(--border-subtle);">
+            <div class="px-4 py-2.5 grid grid-cols-1 sm:grid-cols-[132px_1fr] gap-1 sm:gap-4 items-center text-xs" style="border-color: var(--border-subtle);">
+              <span style="color: var(--text-muted);" class="font-medium">HTML 경로</span>
+              <code id="detail-path" class="font-mono text-xs truncate" style="color: var(--text-secondary);"></code>
+            </div>
+            <div class="px-4 py-2.5 grid grid-cols-1 sm:grid-cols-[132px_1fr] gap-1 sm:gap-4 items-center text-xs" style="border-color: var(--border-subtle);">
+              <span style="color: var(--text-muted);" class="font-medium">독립 저장소 DB</span>
+              <div class="flex items-center justify-between gap-2 min-w-0">
+                <code id="detail-db-path" class="font-mono text-xs truncate" style="color: var(--text-secondary);"></code>
+                <span class="shrink-0 text-xs" style="color: var(--text-muted);">WAL · 메모리 캐시</span>
+              </div>
+            </div>
+            <div class="px-4 py-2.5 grid grid-cols-1 sm:grid-cols-[132px_1fr] gap-1 sm:gap-4 items-center text-xs" style="border-color: var(--border-subtle);">
+              <span style="color: var(--text-muted);" class="font-medium">Favicon 소스</span>
+              <span id="detail-favicon-source" class="font-mono text-xs truncate" style="color: var(--text-secondary);"></span>
+            </div>
+          </section>
+
+          <!-- 언더라인 탭 -->
+          <div class="hairline-b flex items-center gap-6 overflow-x-auto whitespace-nowrap text-xs sm:text-[13px]">
+            <button type="button" data-tab="overview" class="tab-item" data-active="true">세이브 관리</button>
+            <button id="tab-btn-keys" type="button" data-tab="keys" class="tab-item hidden" data-active="false">저장 키 <span id="tab-keys-count" class="ml-1 font-mono text-xs" style="color: var(--text-muted);"></span></button>
+            <button type="button" data-tab="settings" class="tab-item" data-active="false">게임 설정</button>
+          </div>
+
+          <!-- 탭 1: 세이브 관리 -->
+          <section id="tab-overview" class="space-y-4">
+            <div id="debug-metrics-bar" class="hidden surface rounded-xl grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x" style="border-color: var(--border-subtle);">
+              <div class="p-4" style="border-color: var(--border-subtle);">
+                <div class="text-xs" style="color: var(--text-muted);">저장된 키</div>
+                <div id="metric-total-keys" class="text-base font-semibold mt-1 tabular-nums">0</div>
+              </div>
+              <div class="p-4" style="border-color: var(--border-subtle);">
+                <div class="text-xs" style="color: var(--text-muted);">대용량 슬롯 (64KiB↑)</div>
+                <div id="metric-ext-keys" class="text-base font-semibold mt-1 tabular-nums">0</div>
+              </div>
+              <div class="p-4" style="border-color: var(--border-subtle);">
+                <div class="text-xs" style="color: var(--text-muted);">전용 저장소 크기</div>
+                <div id="metric-total-size" class="text-base font-semibold mt-1 tabular-nums">0 B</div>
+                <div id="metric-extra-storage" class="text-xs mt-1 tabular-nums" style="color: var(--text-muted);">session 0 · IDB 0</div>
+              </div>
+            </div>
+
+            <div class="surface rounded-xl divide-y" style="border-color: var(--border-subtle);">
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium">세이브 보관 상태</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">이 게임만의 독립 공간에 저장되며 다른 게임과 섞이지 않습니다.</div>
+                </div>
+                <span id="overview-save-pill" class="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-full font-medium shrink-0 self-start sm:self-auto"></span>
+              </div>
+
+              <div class="p-4 flex items-center justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium">시작 시 바로 실행</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">NLL 실행기를 열면 이 게임을 자동으로 시작합니다.</div>
+                </div>
+                <button id="switch-auto-launch" type="button" role="switch" aria-checked="false" class="switch-track" data-on="false">
+                  <span class="switch-thumb"></span>
+                </button>
+              </div>
+            </div>
+
+            <div class="surface rounded-xl divide-y" style="border-color: var(--border-subtle);">
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium">세이브 백업</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">이 게임의 세이브를 JSON 파일로 보관하거나 백업 파일에서 불러옵니다.</div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <button id="btn-export-backup" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">백업 저장</button>
+                  <button id="btn-import-backup" type="button" class="btn-linear-primary h-8 px-3 rounded-lg text-xs font-medium">백업 불러오기</button>
+                  <input id="fallback-backup-input" type="file" accept=".json,.txt,application/json,text/plain" class="hidden" />
+                </div>
+              </div>
+
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium">이전 실행기 세이브 가져오기</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">이전 단일 실행기(<code class="font-mono">storage.sqlite</code>)나 Neutralino DB 파일을 현재 게임으로 가져옵니다.</div>
+                </div>
+                <button id="btn-import-legacy" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium shrink-0">파일 선택...</button>
+              </div>
+
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium" style="color: var(--err);">세이브 초기화</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">이 게임의 세이브와 설정만 지우고 처음부터 시작합니다.</div>
+                </div>
+                <button id="btn-clear-storage" type="button" class="btn-linear-danger h-8 px-3 rounded-lg text-xs font-medium shrink-0">초기화</button>
+              </div>
+            </div>
+
+            <!-- 자동 스냅샷 (타임머신) -->
+            <div id="snapshots-card" class="rounded-xl hairline overflow-hidden" style="background: var(--bg-panel);">
+              <div class="px-4 py-3 flex items-center justify-between gap-3 border-b" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-xs font-semibold">자동 스냅샷 (타임머신)</div>
+                  <div class="text-[11px]" style="color: var(--text-muted);">실행·복원·초기화 직전 세이브 변경분이 있을 때 자동으로 최대 5개까지 기록합니다.</div>
+                </div>
+                <button id="btn-create-snapshot" type="button" class="btn-linear-secondary h-7 px-2.5 rounded-md text-xs font-medium shrink-0">지금 스냅샷</button>
+              </div>
+              <div id="snapshots-list" class="divide-y max-h-60 overflow-y-auto" style="border-color: var(--border-subtle);">
+                <div class="p-4 text-xs" style="color: var(--text-muted);">아직 생성된 스냅샷이 없습니다.</div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 탭 2: 저장 키 (디버그 전용) -->
+          <section id="tab-keys" class="hidden space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs" style="color: var(--text-secondary);">전용 SQLite에 커밋된 키 목록</span>
+              <input id="input-launcher-key-search" type="text" placeholder="키 이름 검색..." class="h-8 px-3 rounded-lg text-xs w-56 focus:outline-none" style="background: var(--bg-surface); border: 1px solid var(--border-subtle); color: var(--text-primary);" />
+            </div>
+            <div id="external-files-list" class="surface rounded-xl divide-y overflow-hidden" style="border-color: var(--border-subtle);"></div>
+          </section>
+
+          <!-- 탭 3: 게임 설정 -->
+          <section id="tab-settings" class="hidden space-y-4">
+            <div class="surface rounded-xl divide-y" style="border-color: var(--border-subtle);">
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5 min-w-0">
+                  <div class="flex items-center gap-2">
+                    <span class="text-[13px] font-medium">게임 버전 변경</span>
+                    <span class="text-xs px-1.5 py-0.5 rounded" style="background: var(--accent-soft); color: var(--accent);">세이브 유지</span>
+                  </div>
+                  <div class="text-xs" style="color: var(--text-secondary);">새 버전의 HTML 파일로 연결만 바꿉니다. 기존 세이브와 설정은 그대로 이어집니다.</div>
+                  <div id="settings-file-label" class="font-mono text-xs truncate pt-1" style="color: var(--text-muted);"></div>
+                </div>
+                <button id="btn-replace-html" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium shrink-0">HTML 변경...</button>
+              </div>
+
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium">새 세이브 프로필 추가</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">같은 게임 HTML을 다른 회차나 모드 조합용으로 분리해 빈 세이브 공간 또는 현재 세이브 복제본을 만듭니다.</div>
+                </div>
+                <button id="btn-duplicate-profile" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium shrink-0">프로필 추가...</button>
+              </div>
+
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium">게임 아이콘 설정</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">HTML 기본 아이콘 대신 원하는 PNG·ICO·WEBP·JPG 이미지를 지정합니다.</div>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <button id="btn-custom-icon" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">아이콘 변경...</button>
+                  <button id="btn-reset-icon" type="button" class="btn-linear-ghost h-8 px-2.5 rounded-lg text-xs">기본값</button>
+                </div>
+              </div>
+
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium">바탕화면 바로가기</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">이 게임 프로필을 바로 실행하는 Windows 바탕화면 바로가기(.lnk)를 만듭니다.</div>
+                </div>
+                <button id="btn-create-shortcut" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium shrink-0">바로가기 만들기</button>
+              </div>
+
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium">게임 파일 폴더 열기</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">이 게임의 HTML 파일과 모드·사운드·이미지 리소스가 들어 있는 폴더를 엽니다.</div>
+                </div>
+                <button id="btn-open-game-folder" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium shrink-0">폴더 열기</button>
+              </div>
+
+              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+                <div class="space-y-0.5">
+                  <div class="text-[13px] font-medium" style="color: var(--err);">목록에서 게임 제거</div>
+                  <div class="text-xs" style="color: var(--text-secondary);">목록에서만 뺄지, 저장된 세이브까지 함께 삭제할지 선택합니다.</div>
+                </div>
+                <button id="btn-remove-game" type="button" class="btn-linear-danger h-8 px-3 rounded-lg text-xs font-medium shrink-0">제거...</button>
+              </div>
+            </div>
+          </section>
+
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 모달: 중복 HTML 감지 -->
+  <div id="modal-duplicate" class="hidden fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="modal-card max-w-md w-full overflow-hidden">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between">
+        <span class="text-[13px] font-semibold">이미 등록된 게임</span>
+        <button type="button" data-close-modal="modal-duplicate" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="p-4 space-y-3">
+        <p class="text-xs leading-relaxed" style="color: var(--text-secondary);">
+          선택한 게임 파일이 이미 목록에 있습니다. 기존 항목으로 이동하거나, 세이브가 분리된 <b style="color: var(--text-primary);">새 프로필</b>로 추가할 수 있습니다.
+        </p>
+        <div class="p-3 rounded-lg hairline text-xs" style="background: var(--bg-app);">
+          <div style="color: var(--text-muted);">기존 등록 게임</div>
+          <div id="dup-existing-name" class="font-medium mt-0.5"></div>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button id="btn-dup-goto" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">기존 항목으로 이동</button>
+          <button id="btn-dup-create" type="button" class="btn-linear-primary h-8 px-3 rounded-lg text-xs font-medium">새 프로필로 추가</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달: 게임 이름 변경 -->
+  <div id="modal-rename" class="hidden fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="modal-card max-w-sm w-full overflow-hidden">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between">
+        <span class="text-[13px] font-semibold">게임 이름 변경</span>
+        <button type="button" data-close-modal="modal-rename" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <form id="form-rename" class="p-4 space-y-3">
+        <input id="input-rename" type="text" maxlength="120" class="w-full h-9 px-3 rounded-lg text-xs focus:outline-none" style="background: var(--bg-app); border: 1px solid var(--border-strong); color: var(--text-primary);" placeholder="표시할 게임 이름" />
+        <div class="flex justify-end gap-2">
+          <button type="button" data-close-modal="modal-rename" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">취소</button>
+          <button type="submit" class="btn-linear-primary h-8 px-3 rounded-lg text-xs font-medium">저장</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 모달: 브라우저 세이브 도구 -->
+  <div id="modal-browser-tools" class="hidden fixed inset-0 z-40 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="modal-card max-w-lg w-full overflow-hidden">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between">
+        <span class="text-[13px] font-semibold">브라우저 세이브 가져오기 · 내보내기</span>
+        <button type="button" data-close-modal="modal-browser-tools" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="divide-y" style="border-color: var(--border-subtle);">
+        <div class="p-4 space-y-2.5" style="border-color: var(--border-subtle);">
+          <div class="text-xs font-semibold">인터넷 창 → NLL 실행기</div>
+          <p class="text-xs" style="color: var(--text-secondary);">크롬·엣지에서 전체 세이브(<code class="font-mono">localStorage · sessionStorage · IndexedDB</code>)를 내려받은 뒤, NLL에서 게임을 골라 <b>백업 불러오기</b>로 넣으세요.</p>
+          <div class="flex flex-wrap gap-2">
+            <button id="btn-open-external-extractor" type="button" class="btn-linear-primary h-8 px-3 rounded-lg text-xs font-medium">백업 도구 열기</button>
+            <button id="btn-copy-console-oneliner" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">콘솔 전체 백업 명령어 복사</button>
+          </div>
+        </div>
+        <div class="p-4 space-y-2.5" style="border-color: var(--border-subtle);">
+          <div class="text-xs font-semibold">NLL 실행기 → 인터넷 창</div>
+          <p class="text-xs" style="color: var(--text-secondary);">원하는 게임의 <b>백업 저장</b> 파일에서 필요한 슬롯만 골라 브라우저로 복원하세요.</p>
+          <div class="flex flex-wrap gap-2">
+            <button id="btn-open-restore-tool" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">복원 도구 열기</button>
+            <button id="btn-copy-restore-command" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">게임 탭 복원 명령어 복사</button>
+          </div>
+        </div>
+        <div class="p-4 space-y-2.5" style="border-color: var(--border-subtle);">
+          <div class="text-xs font-semibold">전체 라이브러리 일괄 백업 · 복원</div>
+          <p class="text-xs" style="color: var(--text-secondary);">등록된 모든 게임 프로필의 세이브(IndexedDB 포함)와 설정을 단일 JSON 파일로 한꺼번에 내보내거나 복원합니다.</p>
+          <div class="flex flex-wrap gap-2">
+            <button id="btn-export-library" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">전체 백업 내보내기</button>
+            <button id="btn-import-library" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">전체 백업 가져오기</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달: 게임 제거 -->
+  <div id="modal-remove" class="hidden fixed inset-0 z-40 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="modal-card max-w-md w-full overflow-hidden">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between">
+        <span class="text-[13px] font-semibold">게임 제거</span>
+        <button type="button" data-close-modal="modal-remove" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="p-4 space-y-3">
+        <p class="text-xs" style="color: var(--text-secondary);"><b id="remove-target-name" style="color: var(--text-primary);"></b> 항목을 제거합니다. 원본 HTML 게임 파일은 삭제되지 않습니다.</p>
+        <div class="space-y-2">
+          <button id="btn-remove-list-only" type="button" class="w-full btn-linear-secondary p-3 rounded-lg text-xs text-left space-y-0.5">
+            <div class="font-medium">목록에서만 제거</div>
+            <div style="color: var(--text-muted);">세이브 파일은 폴더에 그대로 남겨둡니다.</div>
+          </button>
+          <button id="btn-remove-with-data" type="button" class="w-full btn-linear-danger p-3 rounded-lg text-xs text-left space-y-0.5">
+            <div class="font-medium">세이브까지 모두 삭제</div>
+            <div style="opacity: 0.85;">목록과 함께 이 게임의 세이브 데이터를 영구 삭제합니다.</div>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달: 데이터 초기화 확인 -->
+  <div id="confirm-clear-modal" class="hidden fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="modal-card max-w-md w-full overflow-hidden">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between">
+        <span class="text-[13px] font-semibold">세이브 초기화</span>
+        <button id="btn-cancel-clear" type="button" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="p-4 space-y-4">
+        <p class="text-xs leading-relaxed" style="color: var(--text-secondary);">
+          선택된 게임(<b id="clear-target-name" style="color: var(--text-primary);"></b>)의 세이브와 설정만 모두 비웁니다. 다른 게임의 세이브와 원본 HTML 파일은 그대로 유지됩니다.
+        </p>
+        <div class="flex items-center justify-end gap-2">
+          <button type="button" data-close-modal="confirm-clear-modal" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">취소</button>
+          <button id="btn-confirm-clear" type="button" class="btn-linear-danger h-8 px-3 rounded-lg text-xs font-medium">모두 비우기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달: 미해결 WML 참조 표식 안내 -->
+  <div id="modal-unresolved-markers" class="hidden fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="modal-card max-w-md w-full overflow-hidden">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between">
+        <span class="text-[13px] font-semibold">본문이 빠진 WML 참조 표식 발견</span>
+        <button type="button" data-close-modal="modal-unresolved-markers" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="p-4 space-y-3">
+        <p class="text-xs leading-relaxed" style="color: var(--text-secondary);">
+          이 백업 파일에는 실제 세이브 본문 대신 브라우저 <code class="font-mono">IndexedDB</code>를 가리키는 참조 표식만 들어 있는 항목이 있습니다. 브라우저에서 <b>브라우저 도구</b>의 최신 전체 백업(또는 콘솔 전체 백업 명령어)으로 다시 내보내면 본문까지 함께 복원됩니다.
+        </p>
+        <div id="unresolved-markers-list" class="p-3 rounded-lg hairline text-xs font-mono max-h-32 overflow-y-auto subtle-scroll space-y-1" style="background: var(--bg-app); color: var(--warn);"></div>
+        <div class="flex flex-wrap justify-end gap-2 pt-1">
+          <button id="btn-unresolved-cancel" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">취소</button>
+          <button id="btn-unresolved-skip" type="button" class="btn-linear-primary h-8 px-3 rounded-lg text-xs font-medium">표식 항목 제외하고 나머지 복원</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 모달: Linear 커맨드 팔레트 (⌘K) -->
+  <div id="modal-cmdk" class="hidden fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-start justify-center pt-20 p-4">
+    <div class="modal-card max-w-lg w-full overflow-hidden">
+      <div class="px-3.5 py-2.5 hairline-b flex items-center gap-2.5">
+        <svg class="w-4 h-4 shrink-0" style="color: var(--text-muted);" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5" stroke-linecap="round"/></svg>
+        <input id="input-cmdk" type="text" placeholder="게임 전환 또는 명령 입력..." class="w-full bg-transparent text-xs sm:text-[13px] focus:outline-none" style="color: var(--text-primary);" />
+        <span class="kbd">ESC</span>
+      </div>
+      <div id="cmdk-list" class="p-1.5 max-h-72 overflow-y-auto subtle-scroll space-y-0.5"></div>
+    </div>
+  </div>
+
+  <!-- 오버레이: 파일 드래그 앤 드롭 -->
+  <div id="drop-overlay" class="hidden fixed inset-0 z-40 bg-black/70 backdrop-blur-[3px] flex items-center justify-center p-6 pointer-events-none">
+    <div class="modal-card max-w-md w-full p-6 text-center space-y-2 border-2 border-dashed" style="border-color: var(--accent);">
+      <div id="drop-overlay-title" class="text-sm font-semibold" style="color: var(--text-primary);">파일을 놓아 추가 또는 복원</div>
+      <div id="drop-overlay-sub" class="text-xs" style="color: var(--text-secondary);">HTML 게임 파일(.html) 또는 JSON 백업 파일(.json)을 지원합니다.</div>
+    </div>
+  </div>
+
+  <!-- 모달: 최초 실행 사용 가이드 -->
+  <div id="modal-guide" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="modal-card max-w-lg w-full overflow-hidden">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between">
+        <span class="text-[13px] font-semibold">NLL 실행기 빠른 안내</span>
+        <button id="btn-close-guide-x" type="button" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="p-4 space-y-2.5 text-xs">
+        <div class="p-3 rounded-lg hairline space-y-1" style="background: var(--bg-app);">
+          <div class="font-semibold" style="color: var(--text-primary);">1. 드래그 앤 드롭으로 바로 추가 · 복원</div>
+          <div class="leading-relaxed" style="color: var(--text-secondary);">실행기 창에 <code class="font-mono">.html</code> 게임 파일을 끌어다 놓으면 바로 추가되고, <code class="font-mono">.json</code> 백업 파일을 놓으면 선택된 게임에 즉시 복원됩니다.</div>
+        </div>
+        <div class="p-3 rounded-lg hairline space-y-1" style="background: var(--bg-app);">
+          <div class="font-semibold" style="color: var(--text-primary);">2. 게임 중 마우스 우클릭 메뉴</div>
+          <div class="leading-relaxed" style="color: var(--text-secondary);">플레이 중 <b>우클릭</b>으로 게임별 볼륨·음소거·배율(<code class="font-mono">Ctrl +/-/0</code>)·전체화면(<code class="font-mono">F11</code>)·새로고침·폴더 열기·백업·종료를 이용할 수 있습니다. (<code class="font-mono">Shift + 우클릭</code>은 기본 메뉴)</div>
+        </div>
+        <div class="p-3 rounded-lg hairline space-y-1" style="background: var(--bg-app);">
+          <div class="font-semibold" style="color: var(--text-primary);">3. 게임별 완전 독립 세이브 &amp; 안전한 버전업</div>
+          <div class="leading-relaxed" style="color: var(--text-secondary);">게임과 프로필마다 모든 저장공간이 분리되며, 새 버전이 나오면 <b>게임 설정 → HTML 변경</b>으로 기존 세이브를 그대로 이어갈 수 있습니다.</div>
+        </div>
+        <div class="flex justify-end pt-1">
+          <button id="btn-close-guide" type="button" class="btn-linear-primary h-8 px-4 rounded-lg text-xs font-medium">확인 · 시작하기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 프로필 복제 선택 모달 -->
+  <div id="modal-duplicate-profile" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <div class="w-full max-w-md rounded-xl hairline shadow-2xl p-5 space-y-4" style="background: var(--bg-panel);">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <h3 class="text-sm font-semibold">새 세이브 프로필 만들기</h3>
+          <p class="text-xs mt-1" style="color: var(--text-secondary);">같은 게임 HTML을 사용하는 독립 프로필을 어떻게 시작할까요?</p>
+        </div>
+        <button data-close-modal="modal-duplicate-profile" type="button" class="btn-linear-ghost h-7 w-7 rounded-md flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="space-y-2">
+        <button id="btn-dup-profile-empty" type="button" class="w-full text-left p-3 rounded-lg hairline hover:bg-[var(--bg-hover)] transition space-y-1">
+          <div class="text-xs font-semibold">빈 세이브로 새 프로필 만들기</div>
+          <div class="text-xs" style="color: var(--text-secondary);">처음부터 새 회차를 시작하거나 다른 모드 조합을 실험합니다.</div>
+        </button>
+        <button id="btn-dup-profile-copy" type="button" class="w-full text-left p-3 rounded-lg hairline hover:bg-[var(--bg-hover)] transition space-y-1">
+          <div class="text-xs font-semibold">현재 세이브를 복제해서 분기 만들기</div>
+          <div class="text-xs" style="color: var(--text-secondary);">현재 진행 상태와 IndexedDB 데이터를 그대로 복사해 분기를 나눕니다.</div>
+        </button>
+      </div>
+      <div class="flex justify-end">
+        <button data-close-modal="modal-duplicate-profile" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs">취소</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 프로필 메모 편집 모달 -->
+  <div id="modal-note" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <form id="form-note" class="w-full max-w-md rounded-xl hairline shadow-2xl p-5 space-y-4" style="background: var(--bg-panel);">
+      <h3 class="text-sm font-semibold">프로필 메모 편집</h3>
+      <input id="input-note" type="text" maxlength="200" placeholder="예: 2회차 순애 루트 · 사운드 모드 적용" class="w-full h-9 px-3 rounded-lg text-xs hairline outline-none focus:border-[var(--accent)]" style="background: var(--bg-app);">
+      <div class="flex justify-end gap-2">
+        <button data-close-modal="modal-note" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs">취소</button>
+        <button type="submit" class="btn-linear-primary h-8 px-3 rounded-lg text-xs font-medium">저장</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- 앱 설정 & 고급 기능(MCP) 모달 -->
+  <div id="modal-app-settings" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <div class="w-full max-w-xl max-h-[88vh] overflow-y-auto rounded-xl hairline shadow-2xl p-5 space-y-4" style="background: var(--bg-panel);">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <h3 class="text-sm font-semibold">실행기 설정</h3>
+          <p class="text-xs mt-1" style="color: var(--text-secondary);">기본 화면 설정과 고급(Advanced) 자동화 기능을 관리합니다.</p>
+        </div>
+        <button data-close-modal="modal-app-settings" type="button" class="btn-linear-ghost h-7 w-7 rounded-md flex items-center justify-center text-xs">✕</button>
+      </div>
+
+      <!-- 일반 설정 -->
+      <div class="rounded-xl hairline p-4 flex items-center justify-between gap-3" style="background: var(--bg-app);">
+        <div class="space-y-0.5">
+          <div class="text-xs font-semibold">화면 테마</div>
+          <div class="text-xs" style="color: var(--text-secondary);">다크 / 라이트 화면 전환</div>
+        </div>
+        <button id="btn-settings-theme" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">다크 ↔ 라이트</button>
+      </div>
+
+      <!-- 실행기 업데이트 -->
+      <div class="rounded-xl hairline p-4 space-y-3" style="background: var(--bg-app);">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="space-y-0.5">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-semibold">실행기 버전 · 자동 업데이트</span>
+              <span id="settings-app-version" class="text-[11px] font-mono px-1.5 py-0.5 rounded hairline" style="color: var(--text-secondary);"></span>
+            </div>
+            <div id="settings-updater-status" class="text-xs" style="color: var(--text-secondary);"></div>
+          </div>
+          <button id="btn-check-update" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium shrink-0">지금 업데이트 확인</button>
+        </div>
+        <div class="flex items-center justify-between gap-3 pt-2 hairline-t">
+          <div class="space-y-0.5">
+            <div class="text-xs font-medium">실행 시 자동 업데이트 확인</div>
+            <div class="text-[11px]" style="color: var(--text-muted);">새 릴리스의 ML-DSA-87 + RSA-4096-PSS 하이브리드 서명을 검증한 뒤 안내합니다.</div>
+          </div>
+          <button id="switch-auto-update" type="button" role="switch" aria-checked="true" data-on="true" class="switch-track shrink-0"><span class="switch-thumb"></span></button>
+        </div>
+        <div id="update-check-feedback" class="hidden text-xs" style="color: var(--text-secondary);"></div>
+      </div>
+
+      <!-- 고급 기능 마스터 스위치 -->
+      <div class="rounded-xl hairline p-4 flex items-center justify-between gap-3" style="background: var(--bg-app);">
+        <div class="space-y-0.5">
+          <div class="text-xs font-semibold">고급 기능 (Advanced)</div>
+          <div class="text-xs" style="color: var(--text-secondary);">AI/MCP 외부 제어 · 자동플레이 · MCP 바로가기 같은 고급 설정을 켭니다.</div>
+        </div>
+        <button id="switch-advanced-mode" type="button" role="switch" aria-checked="false" data-on="false" class="switch-track shrink-0"><span class="switch-thumb"></span></button>
+      </div>
+
+      <!-- MCP 외부 제어 & 자동플레이 카드 (고급 기능 ON 시에만 노출) -->
+      <div id="mcp-settings-card" class="hidden rounded-xl hairline divide-y overflow-hidden" style="background: var(--bg-app); border-color: var(--border-subtle);">
+        <!-- 현재 창 상태 -->
+        <div class="p-4 flex flex-wrap items-center justify-between gap-3">
+          <div class="space-y-1 min-w-0">
+            <div class="flex items-center gap-2">
+              <span id="mcp-status-dot" class="w-2 h-2 rounded-full shrink-0" style="background: var(--text-muted);"></span>
+              <span class="text-xs font-semibold">MCP 외부 제어 · 자동플레이</span>
+            </div>
+            <div id="mcp-status-text" class="text-xs font-mono truncate" style="color: var(--text-secondary);">비활성 상태</div>
+          </div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button id="btn-mcp-session-toggle" type="button" class="btn-linear-secondary h-7 px-2.5 rounded-md text-xs font-medium">지금 창에서 켜기</button>
+            <button id="btn-mcp-kill-toggle" type="button" class="btn-linear-ghost h-7 px-2.5 rounded-md text-xs">일시중지</button>
+          </div>
+        </div>
+
+        <!-- 3단 실행 모드 -->
+        <div class="p-4 space-y-2" style="border-color: var(--border-subtle);">
+          <div class="text-xs font-semibold">MCP 실행 방식</div>
+          <div class="grid grid-cols-3 gap-1.5">
+            <button id="btn-mcp-mode-off" type="button" class="btn-linear-secondary h-8 px-2 rounded-lg text-xs font-medium">사용 안 함</button>
+            <button id="btn-mcp-mode-shortcut" type="button" class="btn-linear-secondary h-8 px-2 rounded-lg text-xs font-medium">MCP 바로가기만</button>
+            <button id="btn-mcp-mode-always" type="button" class="btn-linear-secondary h-8 px-2 rounded-lg text-xs font-medium">항상 자동 시작</button>
+          </div>
+          <div class="text-[11px]" style="color: var(--text-muted);">‘MCP 바로가기만’을 권장합니다. 여러 창을 띄워도 단일 허브 포트에서 모든 게임 창을 통합 제어합니다.</div>
+        </div>
+
+        <!-- 포트 & 토큰 & 클라이언트 설정 -->
+        <div class="p-4 space-y-3" style="border-color: var(--border-subtle);">
+          <div class="flex items-center gap-2">
+            <label for="input-mcp-port" class="text-xs font-medium shrink-0 w-20">허브 포트</label>
+            <input id="input-mcp-port" type="number" min="1024" max="65535" value="39120" class="w-28 h-8 px-2.5 rounded-lg text-xs font-mono hairline outline-none" style="background: var(--bg-panel);">
+            <button id="btn-mcp-save-port" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">적용</button>
+            <span class="text-[11px] truncate" style="color: var(--text-muted);">기본 39120</span>
+          </div>
+
+          <div class="flex items-center gap-1.5">
+            <span class="text-xs font-medium shrink-0 w-20">접속 토큰</span>
+            <input id="input-mcp-token" type="password" readonly class="flex-1 min-w-0 h-8 px-2.5 rounded-lg text-xs font-mono hairline outline-none" style="background: var(--bg-panel);">
+            <button id="btn-mcp-toggle-token" type="button" class="btn-linear-ghost h-8 px-2 rounded-lg text-xs">보기</button>
+            <button id="btn-mcp-copy-token" type="button" class="btn-linear-secondary h-8 px-2.5 rounded-lg text-xs">복사</button>
+            <button id="btn-mcp-regen-token" type="button" class="btn-linear-ghost h-8 px-2 rounded-lg text-xs">재발급</button>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 pt-0.5">
+            <button id="btn-mcp-copy-http" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">HTTP 설정 JSON 복사</button>
+            <button id="btn-mcp-copy-stdio" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">stdio 설정 JSON 복사</button>
+          </div>
+        </div>
+
+        <!-- 안전장치 & 개별 위험 권한 -->
+        <div class="p-4 space-y-3" style="border-color: var(--border-subtle);">
+          <div class="flex items-center justify-between gap-3">
+            <div class="space-y-0.5">
+              <div class="text-xs font-medium">자동플레이 시작 전 자동 스냅샷</div>
+              <div class="text-[11px]" style="color: var(--text-muted);">MCP 첫 조작 직전에 타임머신 스냅샷을 자동으로 저장합니다.</div>
+            </div>
+            <button id="switch-mcp-auto-snapshot" type="button" role="switch" aria-checked="true" data-on="true" class="switch-track shrink-0"><span class="switch-thumb"></span></button>
+          </div>
+
+          <div class="flex items-center justify-between gap-3">
+            <div class="space-y-0.5">
+              <div class="text-xs font-medium">임의 JS 실행 허용 (<code class="font-mono">game_eval</code>)</div>
+              <div class="text-[11px]" style="color: var(--text-muted);">게임 내부 변수 읽기·스크립트 평가를 허용합니다. (기본 꺼짐)</div>
+            </div>
+            <button id="switch-mcp-allow-eval" type="button" role="switch" aria-checked="false" data-on="false" class="switch-track shrink-0"><span class="switch-thumb"></span></button>
+          </div>
+
+          <div class="flex items-center justify-between gap-3">
+            <div class="space-y-0.5">
+              <div class="text-xs font-medium">저장소 직접 쓰기·삭제 허용 (<code class="font-mono">storage_write</code>)</div>
+              <div class="text-[11px]" style="color: var(--text-muted);">localStorage/sessionStorage 직접 쓰기·삭제를 허용합니다. (기본 꺼짐)</div>
+            </div>
+            <button id="switch-mcp-allow-write" type="button" role="switch" aria-checked="false" data-on="false" class="switch-track shrink-0"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+
+        <!-- MCP 바로가기 빠른 생성 -->
+        <div class="p-4 space-y-2" style="border-color: var(--border-subtle);">
+          <div class="text-xs font-semibold">MCP 모드 바탕화면 바로가기</div>
+          <p class="text-[11px]" style="color: var(--text-muted);">MCP 배지 아이콘이 합성된 바탕화면 바로가기(.lnk)를 생성합니다.</p>
+          <div class="flex flex-wrap gap-2">
+            <button id="btn-mcp-shortcut-launcher" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">런처 MCP 바로가기</button>
+            <button id="btn-mcp-shortcut-game" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">선택 게임 MCP 바로가기</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 바탕화면 바로가기 선택 모달 (고급 기능 ON 시) -->
+  <div id="modal-shortcut" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <div class="w-full max-w-md rounded-xl hairline shadow-2xl p-5 space-y-4" style="background: var(--bg-panel);">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <h3 class="text-sm font-semibold">바탕화면 바로가기 만들기</h3>
+          <p id="shortcut-target-subtitle" class="text-xs mt-1" style="color: var(--text-secondary);">원하는 실행 방식의 바로가기를 선택하세요.</p>
+        </div>
+        <button data-close-modal="modal-shortcut" type="button" class="btn-linear-ghost h-7 w-7 rounded-md flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="grid grid-cols-2 gap-3">
+        <button id="btn-shortcut-normal" type="button" class="p-3.5 rounded-xl hairline hover:bg-[var(--bg-hover)] transition flex flex-col items-center gap-2.5 text-center">
+          <img id="preview-shortcut-normal" src="vendor/nll-icon.png" alt="" class="w-16 h-16 rounded-xl object-cover hairline" />
+          <div class="space-y-0.5">
+            <div class="text-xs font-semibold">일반 바로가기</div>
+            <div class="text-[11px]" style="color: var(--text-muted);">평소 플레이용</div>
+          </div>
+        </button>
+        <button id="btn-shortcut-mcp" type="button" class="p-3.5 rounded-xl hairline hover:bg-[var(--bg-hover)] transition flex flex-col items-center gap-2.5 text-center">
+          <img id="preview-shortcut-mcp" src="vendor/nll-icon.png" alt="" class="w-16 h-16 rounded-xl object-cover hairline" />
+          <div class="space-y-0.5">
+            <div class="text-xs font-semibold">MCP 모드 바로가기</div>
+            <div class="text-[11px]" style="color: #22d3ee;">MCP 배지 + 자동 연결</div>
+          </div>
+        </button>
+      </div>
+      <div class="flex justify-end">
+        <button data-close-modal="modal-shortcut" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs">취소</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MCP 긴급 일시중지 (Kill Switch) 배지 -->
+  <button id="mcp-kill-pill" type="button" style="z-index: 1005; background: rgba(14,17,24,0.92); color: #ecfeff; border: 1px solid rgba(34,211,238,0.45);" class="hidden fixed bottom-4 left-4 h-8 px-3 rounded-full text-xs font-medium shadow-lg items-center gap-2 backdrop-blur-md">
+    <span id="mcp-kill-dot" class="w-2 h-2 rounded-full" style="background: #22d3ee;"></span>
+    <span id="mcp-kill-label">MCP 활성 · 일시중지</span>
+  </button>
+
+  <!-- 실행기 업데이트 상세 & 적용 모달 -->
+  <div id="modal-update" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 modal-backdrop">
+    <div class="w-full max-w-lg rounded-xl hairline shadow-2xl overflow-hidden" style="background: var(--bg-panel);">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between gap-3">
+        <div class="flex items-center gap-2">
+          <span class="text-[13px] font-semibold">NLL 실행기 업데이트</span>
+          <span id="update-modal-badge" class="text-[11px] px-2 py-0.5 rounded-full font-medium" style="background: var(--ok-soft); color: var(--ok);">ML-DSA-87 + RSA-4096-PSS 서명 검증됨</span>
+        </div>
+        <button id="btn-update-close-x" type="button" data-close-modal="modal-update" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <div class="p-4 space-y-3">
+        <div class="grid grid-cols-3 gap-2 text-xs">
+          <div class="p-2.5 rounded-lg hairline" style="background: var(--bg-app);">
+            <div style="color: var(--text-muted);">현재 → 새 버전</div>
+            <div id="update-version-pair" class="font-mono font-semibold mt-0.5"></div>
+          </div>
+          <div class="p-2.5 rounded-lg hairline" style="background: var(--bg-app);">
+            <div style="color: var(--text-muted);">파일 크기</div>
+            <div id="update-asset-size" class="font-mono font-semibold mt-0.5"></div>
+          </div>
+          <div class="p-2.5 rounded-lg hairline" style="background: var(--bg-app);">
+            <div style="color: var(--text-muted);">배포일</div>
+            <div id="update-published-at" class="font-mono font-semibold mt-0.5 truncate"></div>
+          </div>
+        </div>
+
+        <div class="space-y-1">
+          <div class="text-xs font-medium" style="color: var(--text-secondary);">변경 사항</div>
+          <pre id="update-release-notes" class="p-3 rounded-lg hairline text-xs whitespace-pre-wrap break-words max-h-48 overflow-y-auto subtle-scroll leading-relaxed" style="background: var(--bg-app); color: var(--text-primary); font-family: inherit;"></pre>
+        </div>
+
+        <div id="update-progress-wrap" class="hidden space-y-1.5 pt-1">
+          <div class="flex items-center justify-between text-xs">
+            <span id="update-progress-text" style="color: var(--text-secondary);">준비 중...</span>
+            <span id="update-progress-pct" class="font-mono tabular-nums">0%</span>
+          </div>
+          <div class="w-full h-2 rounded-full overflow-hidden" style="background: var(--bg-app);">
+            <div id="update-progress-bar" class="h-full transition-all duration-150" style="width: 0%; background: var(--accent);"></div>
+          </div>
+        </div>
+
+        <div id="update-error-box" class="hidden p-2.5 rounded-lg hairline text-xs break-all" style="background: var(--err-soft); color: var(--err);"></div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <div class="flex items-center gap-1.5">
+            <button id="btn-update-skip" type="button" class="btn-linear-ghost h-8 px-2.5 rounded-lg text-xs">이 버전 건너뛰기</button>
+            <button id="btn-update-open-release" type="button" class="btn-linear-ghost h-8 px-2.5 rounded-lg text-xs">GitHub 페이지 열기</button>
+          </div>
+          <div class="flex items-center gap-2">
+            <button id="btn-update-later" type="button" data-close-modal="modal-update" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">나중에</button>
+            <button id="btn-update-install" type="button" class="btn-linear-primary h-8 px-3.5 rounded-lg text-xs font-medium">지금 업데이트 및 재시작</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</body>
+</html>

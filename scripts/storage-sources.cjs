@@ -23,7 +23,7 @@ function synchronize() {
   const mixin = fs.readFileSync(path.join(root, 'storage-chunk-backend.py'), 'utf8');
   py = py.replace(/class SqliteDeltaStore(?:\(ChunkStoreMixin\))?:/, '# BEGIN CHUNK STORE\n' + mixin + '\n# END CHUNK STORE\nclass SqliteDeltaStore(ChunkStoreMixin):');
   fs.writeFileSync(pythonPath, py);
-  const codec = fs.readFileSync(path.join(root, 'storage-chunks.js'), 'utf8').split("if (typeof module")[0].trim() + '\n' + fs.readFileSync(path.join(root, 'storage-chunk-worker.js'), 'utf8').split("if (typeof module")[0].trim();
+  const codec = ['storage-chunks.js', 'storage-chunk-worker.js', 'storage-game-compat.js'].map(file => fs.readFileSync(path.join(root, file), 'utf8').split("if (typeof module")[0].trim()).join('\n');
   const oldStart = bridge.indexOf('  // BEGIN CHUNK CODEC');
   if (oldStart >= 0) bridge = bridge.slice(0, oldStart).trimEnd() + '\n\n' + bridge.slice(bridge.indexOf('  const BRIDGE_VERSION', oldStart));
   bridge = bridge.replace('  const BRIDGE_VERSION', '  // BEGIN CHUNK CODEC\n' + codec + '\n  // END CHUNK CODEC\n\n  const BRIDGE_VERSION');
@@ -35,12 +35,15 @@ function synchronize() {
     const tail = bridge.indexOf(';', end) + 1;
     bridge = bridge.slice(0, start) + `    const ${name} = [\n${lines.join('\n')}\n    ].join(${JSON.stringify(newline)});` + bridge.slice(tail);
   }
+  if (/<\/script/i.test(bridge)) throw new Error('Bridge sources must escape closing script tags before embedding in HTML');
   fs.writeFileSync(bridgePath, bridge);
   const launcherPath = path.join(root, 'launcher.html');
   let launcher = fs.readFileSync(launcherPath, 'utf8');
   const script = launcher.indexOf('(function initNeutralinoStorageBridgeV9(');
   const start = launcher.lastIndexOf('/**', script);
-  const end = launcher.indexOf('</script>', script);
+  const bridgeEnd = launcher.indexOf("})(typeof window !== 'undefined' ? window : globalThis);", script);
+  const end = launcher.indexOf('</script>', bridgeEnd);
+  if (script < 0 || start < 0 || bridgeEnd < 0 || end < 0) throw new Error('Launcher bridge boundaries not found');
   launcher = launcher.slice(0, start) + bridge.trimEnd() + '\n  ' + launcher.slice(end);
   const version = bridge.match(/const BRIDGE_VERSION = (\d+)/)[1];
   launcher = launcher.replace(/neutralino-storage-bridge\.js\?v=\d+/g, 'neutralino-storage-bridge.js?v=' + version);

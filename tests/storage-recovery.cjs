@@ -7,6 +7,7 @@ const { webcrypto, createHash } = require('crypto');
 const { createStorageChunkCodec } = require('../storage-chunks.js');
 global.createStorageChunkCodec = createStorageChunkCodec;
 const { createStorageChunkWorker } = require('../storage-chunk-worker.js');
+const { createGameStorageCompatibility } = require('../storage-game-compat.js');
 const assert = require('assert/strict');
 const { getSources } = require('../scripts/storage-sources.cjs');
 const root = path.resolve(__dirname, '..');
@@ -27,7 +28,7 @@ function makeBridge(dir, extra = {}) {
     WINDOW_NAME_PREFIX: source.match(/const WINDOW_NAME_PREFIX = '([^']+)'/)[1],
     createJsonDeltaWorkerClient: () => null, ensureNeutralinoEnvironment() {}, TextEncoder, Map, Set, Date, Uint8Array, console,
     setTimeout: (fn, ms) => { const timer = setTimeout(fn, ms); if (ms === 30000) timer.unref(); return timer; }, clearTimeout, performance, TextDecoder, atob, fetch, AbortController, ArrayBuffer, DataView, createStorageChunkCodec, createStorageChunkWorker, joinPath: (...p) => path.join(...p), sessionGet: () => null, sessionSet() {},
-    syncHttpGetText: extra.syncGet || (() => null), window: extra.window,
+    syncHttpGetText: extra.syncGet || (() => null), window: extra.window, createGameStorageCompatibility,
   };
   const Bridge = vm.runInNewContext(`(${classText})`, context);
   const bridge = new Bridge({ chunkStorage: false, storageDir: dir, customFs: { readFile: p => fsp.readFile(p, 'utf8'), getStats: p => fsp.stat(p) },
@@ -40,9 +41,9 @@ function makeBridge(dir, extra = {}) {
 const hash = s => createHash('sha256').update(s).digest('hex');
 async function fixture() {
   const dir = await fsp.mkdtemp(path.join(root, '.tmp/save-recovery/test-'));
-  const values = { settings: 'old', 'tavern-game': JSON.stringify({ text: '한글😀'.repeat(20000) }), '__proto__': 'not-special' };
-  const manifest = { __updatedAt__: 100, __revision__: 3, __external__: { 'tavern-game': 'blob_test.dat' }, data: { settings: values.settings } };
-  await fsp.writeFile(path.join(dir, 'blob_test.dat'), values['tavern-game']);
+  const values = { settings: 'old', 'save-main': JSON.stringify({ text: '한글😀'.repeat(20000) }), '__proto__': 'not-special' };
+  const manifest = { __updatedAt__: 100, __revision__: 3, __external__: { 'save-main': 'blob_test.dat' }, data: { settings: values.settings } };
+  await fsp.writeFile(path.join(dir, 'blob_test.dat'), values['save-main']);
   await fsp.writeFile(path.join(dir, 'storage.json'), JSON.stringify(manifest));
   return { dir, values, manifest };
 }
@@ -55,7 +56,7 @@ async function test() {
   const { dir, values, manifest } = await fixture();
   const { bridge: b, globalStub } = makeBridge(dir);
   await b.init();
-  assert.equal(b.memory.get('tavern-game'), values['tavern-game']);
+  assert.equal(b.memory.get('save-main'), values['save-main']);
   const originalBlobHash = hash(await fsp.readFile(path.join(dir, 'blob_test.dat')));
   assert.equal(backend(path.join(dir, 'storage.sqlite'), 'exportAll').saveCommit.verified, true);
   console.log('PASS migration and reopened SHA-256 validation');
@@ -95,11 +96,11 @@ async function test() {
   const flushing = b.flushAll();
   await arrived;
   b._setInternal('settings', 'second', false);
-  b._removeInternal('tavern-game', false);
+  b._removeInternal('save-main', false);
   release();
   await flushing;
   let data = backend(path.join(dir, 'storage.sqlite'), 'exportAll').data;
-  assert.equal(data.settings, 'second'); assert(!('tavern-game' in data));
+  assert.equal(data.settings, 'second'); assert(!('save-main' in data));
   console.log('PASS changes and deletions during an active save reach the next commit');
 
   b.customSqliteStore = async (action, payload) => {
@@ -134,12 +135,12 @@ async function test() {
   const boot = await fixture();
   const fakeWindow = { name: '', location: { pathname: '/game.html' } };
   const { bridge: sync, globalStub: syncGlobal } = makeBridge(boot.dir, { window: fakeWindow,
-    syncGet: url => url.endsWith('storage.json') ? JSON.stringify(boot.manifest) : url.endsWith('blob_test.dat') ? boot.values['tavern-game'] :
-      url.endsWith('sqlite-endpoint.json') ? '{"url":"http://test"}' : url.endsWith('export-meta') ? '{"ok":true,"saveCommit":null,"inlineData":{"tavern-game":"STALE"},"largeKeys":[]}' : null });
+    syncGet: url => url.endsWith('storage.json') ? JSON.stringify(boot.manifest) : url.endsWith('blob_test.dat') ? boot.values['save-main'] :
+      url.endsWith('sqlite-endpoint.json') ? '{"url":"http://test"}' : url.endsWith('export-meta') ? '{"ok":true,"saveCommit":null,"inlineData":{"save-main":"STALE"},"largeKeys":[]}' : null });
   syncGlobal.__IS_WAYWARD_LAUNCHER_UI__ = false;
   sync.restoreSnapshotFromWindowName = () => false;
   assert.equal(sync.bootstrapSyncIfPossible(), true);
-  assert.equal(sync.memory.get('tavern-game'), boot.values['tavern-game']);
+  assert.equal(sync.memory.get('save-main'), boot.values['save-main']);
   await sync.init();
   assert.equal(sync.initialized, true);
   console.log('PASS stale SQLite bootstrap cannot bypass the newer legacy snapshot');
@@ -164,7 +165,7 @@ async function test() {
   }
   const verifiedBoot = verifiedBootstrap(false);
   assert.equal(verifiedBoot.bootstrapSyncIfPossible(), true);
-  assert.equal(hash(verifiedBoot.memory.get('tavern-game') || ''), hash(boot.values['tavern-game']));
+  assert.equal(hash(verifiedBoot.memory.get('save-main') || ''), hash(boot.values['save-main']));
   console.log('PASS verified SQLite fully restores the synchronous game storage');
   const changingBoot = verifiedBootstrap(true);
   assert.equal(changingBoot.bootstrapSyncIfPossible(), false);

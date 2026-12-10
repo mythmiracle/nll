@@ -20,6 +20,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Native close event tests failed' }
     node tests/autosave-coalescing.cjs
     if ($LASTEXITCODE -ne 0) { throw 'Game autosave coalescing tests failed' }
+    node tests/game-storage-compat.cjs
+    if ($LASTEXITCODE -ne 0) { throw 'Shared game storage compatibility tests failed' }
     node tests/browser-storage-restore.cjs
     if ($LASTEXITCODE -ne 0) { throw 'Browser storage restore tests failed' }
     node tests/storage-recovery.cjs

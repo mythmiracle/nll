@@ -6,3 +6,10 @@ userdata
 neutralino.js
 *.log
 .tmp
+src-tauri/target/
+crates/chunk-wasm/target/
+src-tauri/gen/
+src-tauri/icons/
+tauri-web/vendor/
+node_modules/
+dist-tauri/

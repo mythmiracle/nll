@@ -1,0 +1,195 @@
+name: Build and Release NLL Launcher
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '릴리스 버전 태그 (예: v0.10.1, 비워두면 파일의 현재 버전 사용)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and validate metadata alignment
+        id: meta
+        run: |
+          $pkg = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
+          $tauri = (Get-Content -Raw -LiteralPath 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+          $cargoMatch = [regex]::Match((Get-Content -Raw -LiteralPath 'src-tauri/Cargo.toml'), '(?m)^version\s*=\s*"([^"]+)"')
+          if (!$cargoMatch.Success) { throw 'src-tauri/Cargo.toml version not found' }
+          $cargoVer = $cargoMatch.Groups[1].Value
+
+          if ($pkg -ne $tauri -or $pkg -ne $cargoVer) {
+            throw "버전 불일치: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargoVer"
+          }
+
+          $tagName = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $inputTag = '${{ github.event.inputs.tag }}'.Trim()
+            if ($inputTag) { $inputTag } else { "v$pkg" }
+          } else {
+            '${{ github.ref_name }}'
+          }
+
+          if ($tagName -notmatch '^v(.+)$') {
+            throw "태그 형식이 올바르지 않습니다 (vX.Y.Z 필요): $tagName"
+          }
+          $tagVer = $Matches[1]
+          if ($tagVer -ne $pkg) {
+            throw "태그 버전($tagVer)과 프로젝트 버전($pkg)이 일치하지 않습니다. node scripts/bump-version.cjs $tagVer 실행 후 태그를 다시 생성하세요."
+          }
+
+          $pub = Get-Content -Raw -LiteralPath 'src-tauri/release-public-keys.json' | ConvertFrom-Json
+          if (!$pub.configured -or [string]::IsNullOrWhiteSpace($pub.mlDsa87PublicKeyBase64) -or [string]::IsNullOrWhiteSpace($pub.rsa4096PublicKeyPem)) {
+            throw 'src-tauri/release-public-keys.json 이 설정되지 않았습니다.'
+          }
+
+          "version=$pkg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Validate signing secrets
+        env:
+          NLL_SIGN_MLDSA87_SK: ${{ secrets.NLL_SIGN_MLDSA87_SK }}
+          NLL_SIGN_RSA4096_PEM: ${{ secrets.NLL_SIGN_RSA4096_PEM }}
+          NLL_PRIVATE_DEPLOY_KEY: ${{ secrets.NLL_PRIVATE_DEPLOY_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NLL_SIGN_MLDSA87_SK) -or [string]::IsNullOrWhiteSpace($env:NLL_SIGN_RSA4096_PEM) -or [string]::IsNullOrWhiteSpace($env:NLL_PRIVATE_DEPLOY_KEY)) {
+            throw 'GitHub Secrets (NLL_SIGN_MLDSA87_SK, NLL_SIGN_RSA4096_PEM, NLL_PRIVATE_DEPLOY_KEY)가 설정되지 않았습니다.'
+          }
+
+      - name: Checkout private release tools
+        uses: actions/checkout@v4
+        with:
+          repository: mythmiracle/nll-private
+          ssh-key: ${{ secrets.NLL_PRIVATE_DEPLOY_KEY }}
+          path: .tmp/nll-private
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+            .tmp/nll-private/crates/release-signer/target/
+          key: ${{ runner.os }}-nll-cargo-${{ hashFiles('src-tauri/Cargo.lock', '.tmp/nll-private/crates/release-signer/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nll-cargo-
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run JS and storage unit tests
+        run: |
+          node --check tauri-web/app.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check scripts/bump-version.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test tests/storage-session.cjs tests/game-host-audio.cjs tests/mcp-agent.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/browser-storage-bundle.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/browser-storage-restore.cjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run release-signer tests
+        run: cargo test --release --locked --manifest-path .tmp/nll-private/crates/release-signer/Cargo.toml
+
+      - name: Run NLL launcher Rust tests
+        run: .\build-tauri.ps1 -Test
+
+      - name: Build NLL launcher release executable
+        run: .\build-tauri.ps1
+
+      - name: Package portable bundle and sign latest.json (ML-DSA-87 + RSA-4096-PSS)
+        env:
+          NLL_SIGN_MLDSA87_SK: ${{ secrets.NLL_SIGN_MLDSA87_SK }}
+          NLL_SIGN_RSA4096_PEM: ${{ secrets.NLL_SIGN_RSA4096_PEM }}
+        run: |
+          $ver = '${{ steps.meta.outputs.version }}'
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $repo = '${{ github.repository }}'
+          $outDir = Join-Path $PWD 'release-artifacts'
+          $stageDir = Join-Path $PWD '.tmp/release-stage'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+          $exeName = 'nll-launcher-win-x64.exe'
+          $exeOut = Join-Path $outDir $exeName
+          Copy-Item -LiteralPath 'dist-tauri/nll-launcher.exe' -Destination $exeOut -Force
+
+          Copy-Item -LiteralPath 'dist-tauri/nll-launcher.exe' -Destination (Join-Path $stageDir 'nll-launcher.exe') -Force
+          Copy-Item -LiteralPath 'readme.md' -Destination (Join-Path $stageDir 'readme.md') -Force
+          Copy-Item -LiteralPath 'localstorage-extractor.html' -Destination (Join-Path $stageDir 'localstorage-extractor.html') -Force
+          Copy-Item -LiteralPath 'browser-storage-restore.js' -Destination (Join-Path $stageDir 'browser-storage-restore.js') -Force
+          Copy-Item -LiteralPath 'browser-storage-bundle.js' -Destination (Join-Path $stageDir 'browser-storage-bundle.js') -Force
+
+          $zipName = "nll-launcher-v$ver-win-x64.zip"
+          $zipOut = Join-Path $outDir $zipName
+          Compress-Archive -Path "$stageDir/*" -DestinationPath $zipOut -Force
+
+          $downloadUrl = "https://github.com/$repo/releases/download/$tag/$exeName"
+          $releaseUrl = "https://github.com/$repo/releases/tag/$tag"
+          $notesFile = Join-Path $outDir 'notes.txt'
+          "NLL 실행기 $tag 자동 빌드 릴리스" | Set-Content -LiteralPath $notesFile -Encoding utf8
+
+          $manifestOut = Join-Path $outDir 'latest.json'
+          & cargo run --release --locked --manifest-path '.tmp/nll-private/crates/release-signer/Cargo.toml' -- sign `
+            --version $ver `
+            --file $exeOut `
+            --asset-name $exeName `
+            --download-url $downloadUrl `
+            --release-url $releaseUrl `
+            --notes-file $notesFile `
+            --out $manifestOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & cargo run --release --locked --manifest-path '.tmp/nll-private/crates/release-signer/Cargo.toml' -- verify `
+            --manifest $manifestOut `
+            --pubkeys 'src-tauri/release-public-keys.json' `
+            --file $exeOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $sums = @(
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath $exeOut).Hash.ToLowerInvariant())  $exeName",
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath $zipOut).Hash.ToLowerInvariant())  $zipName",
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath $manifestOut).Hash.ToLowerInvariant())  latest.json"
+          )
+          $sums | Set-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Encoding utf8
+          Remove-Item -LiteralPath $notesFile -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: NLL 실행기 ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/nll-launcher-win-x64.exe
+            release-artifacts/nll-launcher-v${{ steps.meta.outputs.version }}-win-x64.zip
+            release-artifacts/latest.json
+            release-artifacts/SHA256SUMS.txt

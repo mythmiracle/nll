@@ -69,17 +69,31 @@ async function test() {
   assert.equal(f.bridge.hasUnsavedChanges(), true);
   assert(f.bridge.storageKeys().includes('tavern-game'));
   assert.equal(f.bridge.proxy.length, 1, 'key enumeration must not force serialization');
-  f.advance(249); assert.equal(f.counts().serializations, 0);
+  f.advance(1199); assert.equal(f.counts().serializations, 0);
   f.advance(1); assert.equal(f.counts().serializations, 1); assert.equal(f.counts().guardCalls, 1);
   assert.equal(f.bridge.memory.get('tavern-game'), f.expected());
   assert.equal(f.bridge.getStats().autosaveMetrics.mergedRequests, 9);
   console.log('PASS ten state updates serialize only the latest state once and retain the existing mod storage guard');
 
   const continuous = fixture(); continuous.install();
-  for (let i = 0; i < 5; i++) { continuous.update(i); continuous.advance(200); }
+  for (let i = 0; i < 20; i++) { continuous.update(i); continuous.advance(200); }
   assert.equal(continuous.counts().serializations, 1);
-  assert.equal(JSON.parse(continuous.bridge.memory.get('tavern-game')).state.state.counter, 4);
-  console.log('PASS continuous updates cannot postpone JSON serialization beyond one second');
+  assert.equal(JSON.parse(continuous.bridge.memory.get('tavern-game')).state.state.counter, 19);
+  console.log('PASS continuous updates cannot postpone JSON serialization beyond four seconds');
+
+  const bursts = fixture(); bursts.install();
+  for (let burst = 0; burst < 5; burst++) {
+    for (let i = 0; i < 10; i++) bursts.update(burst * 10 + i);
+    bursts.advance(800);
+  }
+  assert.equal(bursts.counts().serializations, 1);
+  assert.equal(bursts.bridge.memory.get('tavern-game'), bursts.expected());
+  const custom = fixture();
+  Object.assign(custom.bridge.config, { gameAutosaveDebounceMs: 250, gameAutosaveMaxWaitMs: 1000 });
+  custom.install(); custom.update(1); custom.advance(249);
+  assert.equal(custom.counts().serializations, 0);
+  custom.advance(1); assert.equal(custom.counts().serializations, 1);
+  console.log('PASS adjacent bursts share one JSON conversion and explicit timing overrides remain supported');
 
   for (const boundary of ['read', 'hydrate', 'manual-write', 'manual-read', 'export', 'carrier']) {
     const p = fixture(); p.install(); p.update(42);
@@ -98,7 +112,7 @@ async function test() {
     if (boundary === 'carrier') p.bridge.saveSnapshotToWindowName();
     assert.equal(p.counts().serializations, 1, boundary);
     assert.equal(p.bridge.memory.get('tavern-game'), p.expected());
-    p.advance(2000); assert.equal(p.counts().serializations, 1, boundary + ': no duplicate delayed write');
+    p.advance(5000); assert.equal(p.counts().serializations, 1, boundary + ': no duplicate delayed write');
   }
   console.log('PASS raw reads, hydration, manual slots, backup export and navigation drain pending autosaves before use');
 
@@ -107,7 +121,7 @@ async function test() {
     if (operation === 'remove') p.bridge.proxy.removeItem('tavern-game');
     if (operation === 'clear') p.bridge.proxy.clear();
     if (operation === 'raw-overwrite') p.bridge.proxy.setItem('tavern-game', 'imported-raw-value');
-    p.advance(2000);
+    p.advance(5000);
     assert.equal(p.counts().serializations, 0);
     assert.equal(p.bridge.proxy.getItem('tavern-game'), operation === 'raw-overwrite' ? 'imported-raw-value' : null);
   }
@@ -115,14 +129,14 @@ async function test() {
 
   const mutable = fixture(); mutable.install(); mutable.update(1);
   mutable.store.getState().state.counter = 2;
-  mutable.advance(250);
+  mutable.advance(1200);
   assert.equal(JSON.parse(mutable.bridge.memory.get('tavern-game')).state.state.counter, 2);
   console.log('PASS autosave samples current state at flush without assuming that mod objects are immutable');
 
   const failed = fixture(); failed.install(); failed.update(1);
   const write = failed.bridge._setInternal;
   failed.bridge._setInternal = () => { throw new Error('injected serializer/write failure'); };
-  failed.advance(250);
+  failed.advance(1200);
   assert.equal(failed.bridge._gameAutosave.pending, true);
   assert.match(failed.bridge.lastSaveError, /injected/);
   assert.equal(await failed.bridge.safeExitApplication(), false);
@@ -138,7 +152,7 @@ async function test() {
   asyncStorage.guarded.setItem = async () => {};
   assert.equal(asyncStorage.install(), false, 'known asynchronous storage must keep its original path');
   const unexpectedAsync = fixture(); unexpectedAsync.guarded.setItem = () => Promise.resolve(); unexpectedAsync.install();
-  unexpectedAsync.update(1); unexpectedAsync.advance(250);
+  unexpectedAsync.update(1); unexpectedAsync.advance(1200);
   assert(unexpectedAsync.bridge._storageLoadError);
   assert.equal(await unexpectedAsync.bridge.safeExitApplication(), false);
   assert.equal(unexpectedAsync.globalStub.exitCount, 0);
@@ -152,9 +166,9 @@ async function test() {
     if (!changed) { changed = true; reentrant.update(2); }
     return result;
   };
-  reentrant.update(1); reentrant.advance(250);
+  reentrant.update(1); reentrant.advance(1200);
   assert.equal(reentrant.bridge._gameAutosave.pending, true);
-  reentrant.advance(250);
+  reentrant.advance(1200);
   assert.equal(reentrant.counts().serializations, 2);
   assert.equal(reentrant.bridge.memory.get('tavern-game'), reentrant.expected());
   console.log('PASS a new request arriving during serialization survives for the next batch');
@@ -167,7 +181,7 @@ async function test() {
     __WML__: Object.freeze({ async boot({ render }) { await Promise.resolve(); render(); } }),
   });
   hooked.update(1); assert.equal(hooked.counts().serializations, 0);
-  hooked.advance(250); assert.equal(hooked.counts().serializations, 1); assert.equal(rendered, 1);
+  hooked.advance(1200); assert.equal(hooked.counts().serializations, 1); assert.equal(rendered, 1);
   for (const unknown of ['<html>other game</html>', bootstrap + bootstrap]) assert.equal(hooked.bridge.rewriteGameAutosaveBootstrap(unknown), unknown);
   const disabled = fixture(); disabled.bridge.config.coalesceGameAutosave = false;
   assert.equal(disabled.install(), false); disabled.update(1); assert.equal(disabled.counts().serializations, 1);
@@ -186,7 +200,7 @@ async function test() {
   assert.equal(reopened.memory.get('tavern-game'), saved.expected());
   saved.update(100); await saved.bridge.importDump({ 'tavern-game': 'replacement-from-backup' }, true);
   saved.update(101);
-  saved.advance(2000);
+  saved.advance(5000);
   assert.equal(backend(path.join(dir, 'storage.sqlite'), 'exportAll').data['tavern-game'], 'replacement-from-backup');
   const continued = fixture(dir); continued.bridge.config.chunkStorage = chunkStorage;
   await continued.bridge.init(); continued.install(); continued.update(101);

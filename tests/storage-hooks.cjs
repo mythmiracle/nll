@@ -80,11 +80,11 @@ async function test() {
   assert(!bridge.memory.has('native'));
   console.log('PASS dynamic prototype read/write hooks, captured raw methods, decoded cache invalidation and session storage');
 
-  const values = { settings: 'small', 'tavern-game': JSON.stringify({ state: { text: 'x'.repeat(100000) } }), 'tavern-slot-0': pack(JSON.stringify({ state: { text: 'y'.repeat(100000) } })), utf16: 'x\ud800y' };
+  const values = { settings: 'small', 'save-main': JSON.stringify({ state: { text: 'x'.repeat(100000) } }), 'save-slot-0': pack(JSON.stringify({ state: { text: 'y'.repeat(100000) } })), utf16: 'x\ud800y' };
   const codec = createStorageChunkCodec();
   const manifests = Object.fromEntries(await Promise.all(Object.entries(values).map(async ([key, value]) => [key, (await codec.encode(value)).manifest])));
   const commit = { id: 'catalog-save', format: 22, revision: 7, updatedAt: 200, legacyUpdatedAt: 100, keyCount: 4, verified: true, hashes: Object.fromEntries(Object.entries(manifests).map(([key, value]) => [key, value.root])) };
-  const meta = { ok: true, saveCommit: commit, values: manifests, inlineData: { settings: values.settings }, largeKeys: ['tavern-game', 'tavern-slot-0', 'utf16'] };
+  const meta = { ok: true, saveCommit: commit, values: manifests, inlineData: { settings: values.settings }, largeKeys: ['save-main', 'save-slot-0', 'utf16'] };
   const bodyReads = [];
   const lazy = makeBridge(folder, { window: { name: '', location: { pathname: '/game.html' } }, syncGet(url) {
     if (url.endsWith('storage.json')) return JSON.stringify({ __updatedAt__: 100, data: {} });
@@ -102,20 +102,20 @@ async function test() {
   assert.deepEqual(bodyReads, []);
   assert.equal(lazy.bridge.memory.size, 1);
   assert.equal(lazy.bridge.proxy.length, 4);
-  assert('tavern-slot-0' in lazy.bridge.proxy);
+  assert('save-slot-0' in lazy.bridge.proxy);
   lazy.bridge.ensureSqliteExtensionInstalledAndRunning = async () => { lazy.bridge.sqliteConnected = true; return true; };
   lazy.bridge.customSqliteStore = async action => { assert.equal(action, 'exportMeta'); return meta; };
   lazy.bridge.loadChunkValues = () => { throw new Error('Unexpected full startup restore'); };
   await lazy.bridge.init();
   assert.deepEqual(bodyReads, []);
-  assert.equal(lazy.bridge.proxy.getItem('tavern-game'), values['tavern-game']);
-  assert.deepEqual(bodyReads, ['tavern-game']);
-  assert.equal(lazy.bridge.proxy.getItem('tavern-game'), values['tavern-game']);
-  assert.deepEqual(bodyReads, ['tavern-game']);
-  const restored = lazy.bridge.proxy.getItem('tavern-slot-0');
+  assert.equal(lazy.bridge.proxy.getItem('save-main'), values['save-main']);
+  assert.deepEqual(bodyReads, ['save-main']);
+  assert.equal(lazy.bridge.proxy.getItem('save-main'), values['save-main']);
+  assert.deepEqual(bodyReads, ['save-main']);
+  const restored = lazy.bridge.proxy.getItem('save-slot-0');
   assert.equal(JSON.parse(restored).state.text, 'y'.repeat(100000));
-  assert.equal(lazy.bridge.memory.get('tavern-slot-0'), values['tavern-slot-0']);
-  assert.deepEqual(bodyReads, ['tavern-game', 'tavern-slot-0']);
+  assert.equal(lazy.bridge.memory.get('save-slot-0'), values['save-slot-0']);
+  assert.deepEqual(bodyReads, ['save-main', 'save-slot-0']);
   assert.equal(lazy.bridge.dirtySqliteKeys.size, 0);
   console.log('PASS game startup reads only metadata; large values load once on demand through the loader hook');
   assert.throws(() => lazy.bridge.proxy.getItem('utf16'));

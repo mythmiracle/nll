@@ -7,16 +7,47 @@
   'use strict';
 
   function parseBackup(input) {
-    const data = typeof input === 'string' ? JSON.parse(input.replace(/^\uFEFF/, '').trim()) : input;
-    if (!data || typeof data !== 'object' || Array.isArray(data)) {
-      throw new Error('키와 문자열 값으로 구성된 JSON 백업 파일을 선택해 주세요.');
+    const raw = typeof input === 'string' ? JSON.parse(input.replace(/^\uFEFF/, '').trim()) : input;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('NLL v2 전체 백업 파일(__nllBackupVersion: 2)을 선택해 주세요.');
     }
+    if (typeof input === 'string' && raw.__nllBackupVersion !== 2) {
+      throw new Error('NLL v2 전체 백업 파일(__nllBackupVersion: 2)만 지원합니다. 구형 v1 백업은 지원하지 않습니다.');
+    }
+    if (raw.__nllBackupVersion !== undefined && raw.__nllBackupVersion !== 2) {
+      throw new Error('지원하지 않는 백업 형식입니다. NLL v2 전체 백업 파일을 선택해 주세요.');
+    }
+    const data = raw.__nllBackupVersion === 2
+      ? (raw.localStorage && typeof raw.localStorage === 'object' && !Array.isArray(raw.localStorage) ? raw.localStorage : {})
+      : raw;
     const entries = Object.entries(data);
-    if (!entries.length) throw new Error('백업 파일에 복원할 항목이 없습니다.');
+    if (!entries.length && raw.__nllBackupVersion !== 2) throw new Error('백업 파일에 복원할 항목이 없습니다.');
     if (entries.some(([, value]) => typeof value !== 'string')) {
-      throw new Error('문자열이 아닌 값이 있습니다. 실행기의 「현재 세이브 백업 저장」으로 만든 파일을 선택해 주세요.');
+      throw new Error('문자열이 아닌 값이 있습니다. NLL v2 백업 파일을 선택해 주세요.');
     }
     return Object.assign(Object.create(null), data);
+  }
+
+  function parseFullBackup(input) {
+    const raw = typeof input === 'string' ? JSON.parse(input.replace(/^\uFEFF/, '').trim()) : input;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('NLL v2 전체 백업 파일(__nllBackupVersion: 2)을 선택해 주세요.');
+    }
+    if (raw.__nllBackupVersion !== 2) {
+      throw new Error('NLL v2 전체 백업 파일(__nllBackupVersion: 2)만 지원합니다. 구형 v1 백업은 지원하지 않습니다.');
+    }
+    const local = parseBackup(raw);
+    const session = raw.sessionStorage && typeof raw.sessionStorage === 'object' && !Array.isArray(raw.sessionStorage)
+      ? Object.assign(Object.create(null), raw.sessionStorage)
+      : Object.create(null);
+    for (const [k, v] of Object.entries(session)) {
+      if (typeof v !== 'string') throw new Error('sessionStorage 값이 문자열이 아닙니다: ' + k);
+    }
+    const indexedDB = Array.isArray(raw.indexedDB) ? raw.indexedDB : [];
+    if (!Object.keys(local).length && !Object.keys(session).length && !indexedDB.length) {
+      throw new Error('백업 파일에 복원할 항목이 없습니다.');
+    }
+    return { version: 2, localStorage: local, sessionStorage: session, indexedDB };
   }
 
   // Keep this synchronous: game timers in this tab must not save between writes,
@@ -97,14 +128,14 @@
     const panel = host.attachShadow({ mode: 'closed' });
     panel.innerHTML = `
       <style>
-        :host{font:14px/1.6 system-ui,sans-serif;color:#e2e8f0} *{box-sizing:border-box}
-        section{width:min(600px,90vw);max-height:90vh;overflow:auto;background:#0f172a;border:1px solid #334155;border-radius:18px;padding:24px}
-        h2{margin:0 0 12px;font-size:20px} p{margin:10px 0} small{color:#94a3b8} input[type=file]{width:100%;margin:12px 0}
-        #target{overflow-wrap:anywhere;color:#93c5fd} #keys{max-height:220px;overflow:auto;margin:12px 0}
-        label{display:flex;gap:8px;align-items:baseline;overflow-wrap:anywhere;padding:3px 0} label span{flex:1}
-        button{cursor:pointer;border:1px solid #475569;border-radius:8px;background:#1e293b;color:#e2e8f0;padding:9px 12px;font:inherit}
-        #restore{background:#047857;border-color:#10b981} button:disabled{opacity:.4;cursor:default}
-        #status{white-space:pre-wrap} footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+        :host{font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#f7f8f8} *{box-sizing:border-box}
+        section{width:min(560px,92vw);max-height:90vh;overflow:auto;background:#121316;border:1px solid rgba(255,255,255,0.1);border-radius:14px;padding:22px;box-shadow:0 24px 64px rgba(0,0,0,0.75)}
+        h2{margin:0 0 10px;font-size:16px;font-weight:600} p{margin:8px 0;font-size:12px;color:#8a8f98} small{color:#62666d;font-size:11px} input[type=file]{width:100%;margin:10px 0;font-size:12px;color:#8a8f98}
+        #target{overflow-wrap:anywhere;color:#9ca4ff;font-size:12px;font-family:ui-monospace,monospace} #keys{max-height:220px;overflow:auto;margin:10px 0;border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:6px 10px;background:#08090a}
+        label{display:flex;gap:8px;align-items:baseline;overflow-wrap:anywhere;padding:4px 0;font-size:12px} label span{flex:1}
+        button{cursor:pointer;border:1px solid rgba(255,255,255,0.1);border-radius:8px;background:#181a1f;color:#f7f8f8;padding:7px 12px;font-size:12px;font-weight:500}
+        #restore{background:#5e6ad2;border-color:rgba(255,255,255,0.14)} button:disabled{opacity:.4;cursor:not-allowed}
+        #status{white-space:pre-wrap;font-size:12px;color:#f7f8f8} footer{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
       </style>
       <section role="dialog" aria-modal="true" aria-labelledby="title">
         <h2 id="title">브라우저 세이브 복원</h2>
@@ -122,13 +153,19 @@
     find('#target').textContent = '복원 대상: ' + location.href;
     document.body.appendChild(host);
     let data = Object.create(null);
+    let extraSession = Object.create(null);
+    let extraIndexedDB = [];
     const selected = new Set();
     let readId = 0;
     function summary() {
       let chars = 0;
       for (const key of selected) chars += key.length + data[key].length;
-      find('#status').textContent = `${selected.size}개 선택 · 문자열 크기 약 ${(chars * 2 / 1024 / 1024).toFixed(2)} MiB (UTF-16 기준)`;
-      find('#restore').disabled = !selected.size;
+      const extraParts = [];
+      if (Object.keys(extraSession).length) extraParts.push(`sessionStorage ${Object.keys(extraSession).length}개`);
+      if (extraIndexedDB.length) extraParts.push(`IndexedDB ${extraIndexedDB.length}개`);
+      const extraText = extraParts.length ? ` (+ ${extraParts.join(', ')})` : '';
+      find('#status').textContent = `${selected.size}개 선택 · 문자열 크기 약 ${(chars * 2 / 1024 / 1024).toFixed(2)} MiB (UTF-16 기준)${extraText}`;
+      find('#restore').disabled = !selected.size && !Object.keys(extraSession).length && !extraIndexedDB.length;
     }
     function render() {
       find('#keys').replaceChildren();
@@ -149,14 +186,17 @@
     }
     find('#file').addEventListener('change', async event => {
       const currentRead = ++readId;
-      selected.clear(); data = Object.create(null); render();
+      selected.clear(); data = Object.create(null); extraSession = Object.create(null); extraIndexedDB = []; render();
       const file = event.target.files && event.target.files[0];
       if (!file) return;
       find('#status').textContent = '백업 파일을 읽고 있습니다…';
       try {
         const text = await file.text();
         if (currentRead !== readId) return;
-        data = parseBackup(text);
+        const full = parseFullBackup(text);
+        data = full.localStorage;
+        extraSession = full.sessionStorage;
+        extraIndexedDB = full.indexedDB;
         for (const key of Object.keys(data)) selected.add(key);
         render();
       } catch (error) {
@@ -166,17 +206,28 @@
     find('#all').addEventListener('click', () => { for (const key of Object.keys(data)) selected.add(key); render(); });
     find('#none').addEventListener('click', () => { selected.clear(); render(); });
     find('#close').addEventListener('click', () => host.remove());
-    find('#restore').addEventListener('click', () => {
-      if (!selected.size || !confirm(`선택한 ${selected.size}개 항목을 이 게임의 localStorage에 복원할까요? 같은 키의 기존 값은 덮어씁니다.`)) return;
+    find('#restore').addEventListener('click', async () => {
+      const hasExtra = Object.keys(extraSession).length > 0 || extraIndexedDB.length > 0;
+      if ((!selected.size && !hasExtra) || !confirm(`선택한 ${selected.size}개 항목${hasExtra ? ` 및 sessionStorage/IndexedDB` : ''}을 이 게임의 브라우저 저장소에 복원할까요? 같은 키의 기존 값은 덮어씁니다.`)) return;
       let storage;
       try {
-        storage = nativeStorageAccess();
-        const values = Object.create(null);
-        for (const key of selected) values[key] = data[key];
-        const result = restoreEntries(storage, values);
-        storage.dispose(); storage = null;
-        // Reload in this same task, before game timers or cached mod hooks can save.
-        alert(`${result.count}개 항목을 복원하고 다시 읽어 확인했습니다. 게임을 새로고침합니다.`);
+        let count = 0;
+        if (selected.size) {
+          storage = nativeStorageAccess();
+          const values = Object.create(null);
+          for (const key of selected) values[key] = data[key];
+          const result = restoreEntries(storage, values);
+          count = result.count;
+          storage.dispose(); storage = null;
+        }
+        if (Object.keys(extraSession).length && globalThis.sessionStorage) {
+          for (const [k, v] of Object.entries(extraSession)) globalThis.sessionStorage.setItem(k, v);
+        }
+        if (extraIndexedDB.length && globalThis.NllStorageBundle?.restoreIndexedDB && globalThis.indexedDB) {
+          await globalThis.NllStorageBundle.restoreIndexedDB(globalThis.indexedDB, extraIndexedDB);
+        }
+        // Reload in this same task when synchronous, before game timers or cached mod hooks can save.
+        alert(`${count}개 항목${hasExtra ? ' 및 sessionStorage/IndexedDB' : ''}을 복원하고 확인했습니다. 게임을 새로고침합니다.`);
         location.reload();
       } catch (error) {
         find('#status').textContent = error.message;
@@ -186,6 +237,6 @@
     });
   }
 
-  return { parseBackup, restoreEntries, nativeStorageAccess, open,
+  return { parseBackup, parseFullBackup, restoreEntries, nativeStorageAccess, open,
     consoleCommand: () => `(${createBrowserStorageRestore.toString()})().open();` };
 });

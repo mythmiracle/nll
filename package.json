@@ -1,0 +1,13 @@
+{
+  "name": "nll-launcher",
+  "private": true,
+  "version": "0.10.0",
+  "scripts": {
+    "prepare:tauri": "node scripts/prepare-tauri.cjs && tailwindcss -i tauri-web/launcher.css --content tauri-web/launcher.html,tauri-web/app.js -o tauri-web/vendor/launcher.css --minify"
+  },
+  "devDependencies": {
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "pretendard": "^1.3.9",
+    "tailwindcss": "3.4.17"
+  }
+}

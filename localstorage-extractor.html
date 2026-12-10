@@ -1,238 +1,612 @@
 <!DOCTYPE html>
-<html lang="ko" class="dark">
+<html lang="ko" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Wayward Tavern — 인터넷 창 세이브 백업 · 복원 도구</title>
+  <title>NLL — 브라우저 세이브 백업 · 복원 도구</title>
+  <script src="browser-storage-bundle.js?v=1"></script>
   <script src="browser-storage-restore.js?v=3"></script>
-  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
+    :root[data-theme="dark"] {
+      --bg-app: #08090a;
+      --bg-bar: #0e0f12;
+      --bg-surface: #121316;
+      --bg-elevated: #181a1f;
+      --bg-hover: rgba(255, 255, 255, 0.045);
+      --bg-active: rgba(255, 255, 255, 0.08);
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f7f8f8;
+      --text-sec: #8a8f98;
+      --text-muted: #62666d;
+      --accent: #5e6ad2;
+      --accent-hover: #6c78e0;
+      --accent-soft: rgba(94, 106, 210, 0.15);
+      --ok: #4cb782;
+      --ok-soft: rgba(76, 183, 130, 0.14);
+      --warn: #f2c94c;
+      --warn-soft: rgba(242, 201, 76, 0.12);
+      --err: #e5484d;
+      --err-soft: rgba(229, 72, 77, 0.14);
+    }
+
+    :root[data-theme="light"] {
+      --bg-app: #ffffff;
+      --bg-bar: #f7f8f9;
+      --bg-surface: #ffffff;
+      --bg-elevated: #f3f4f6;
+      --bg-hover: rgba(0, 0, 0, 0.04);
+      --bg-active: rgba(0, 0, 0, 0.075);
+      --border: rgba(0, 0, 0, 0.08);
+      --border-strong: rgba(0, 0, 0, 0.16);
+      --text: #111318;
+      --text-sec: #5c6270;
+      --text-muted: #8a909e;
+      --accent: #5e6ad2;
+      --accent-hover: #4e5bc4;
+      --accent-soft: rgba(94, 106, 210, 0.1);
+      --ok: #26915c;
+      --ok-soft: rgba(38, 145, 92, 0.12);
+      --warn: #b7791f;
+      --warn-soft: rgba(183, 121, 31, 0.1);
+      --err: #cf343a;
+      --err-soft: rgba(207, 52, 58, 0.11);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
     body {
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Malgun Gothic", "맑은 고딕", sans-serif;
-      background-color: #0f172a;
-      color: #f1f5f9;
+      min-height: 100vh;
+      background: var(--bg-app);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Pretendard", "Malgun Gothic", sans-serif;
+      font-size: 13px;
+      line-height: 1.5;
+      letter-spacing: -0.011em;
     }
-    .custom-scrollbar::-webkit-scrollbar {
-      width: 6px;
-      height: 6px;
+    code, pre, .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     }
-    .custom-scrollbar::-webkit-scrollbar-track {
-      background: #1e293b;
+    .hidden { display: none !important; }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--bg-bar);
+      border-bottom: 1px solid var(--border);
     }
-    .custom-scrollbar::-webkit-scrollbar-thumb {
-      background: #475569;
-      border-radius: 3px;
+    .topbar-inner {
+      max-width: 980px;
+      margin: 0 auto;
+      min-height: 48px;
+      padding: 8px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .brand-title { font-weight: 600; font-size: 13px; }
+    .brand-sep { color: var(--text-muted); }
+    .brand-sub { color: var(--text-sec); font-size: 13px; font-weight: 500; }
+    .actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--bg-elevated);
+      color: var(--text);
+      text-decoration: none;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--border-strong); background: var(--bg-active); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn-ghost { background: transparent; border-color: transparent; color: var(--text-sec); }
+    .btn-ghost:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
+    .btn-warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border: 1px solid rgba(242, 201, 76, 0.35);
+    }
+    .btn-sm { height: 28px; padding: 0 10px; }
+
+    .main {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .surface {
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    .banner {
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 12px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .banner-ok { background: var(--ok-soft); border-color: rgba(76, 183, 130, 0.35); color: var(--ok); }
+    .banner-err { background: var(--err-soft); border-color: rgba(229, 72, 77, 0.38); color: var(--err); }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .metric-cell {
+      padding: 14px 16px;
+      border-right: 1px solid var(--border);
+    }
+    .metric-cell:last-child { border-right: 0; }
+    .metric-label { font-size: 12px; color: var(--text-muted); }
+    .metric-val {
+      margin-top: 4px;
+      font-size: 18px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .metric-sub { margin-top: 4px; font-size: 12px; color: var(--text-sec); }
+
+    .tabs {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      border-bottom: 1px solid var(--border);
+    }
+    .tab-btn {
+      position: relative;
+      background: transparent;
+      border: 0;
+      padding: 10px 2px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-sec);
+      cursor: pointer;
+    }
+    .tab-btn:hover { color: var(--text); }
+    .tab-btn.active { color: var(--text); font-weight: 600; }
+    .tab-btn.active::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: -1px;
+      height: 2px;
+      background: var(--accent);
+      border-radius: 2px 2px 0 0;
+    }
+
+    .row-item {
+      padding: 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .row-item:last-child { border-bottom: 0; }
+    .row-title { font-size: 13px; font-weight: 600; }
+    .row-desc { font-size: 12px; color: var(--text-sec); margin-top: 2px; }
+
+    .warn-card {
+      padding: 16px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .warn-card.alert {
+      background: var(--warn-soft);
+      border-color: rgba(242, 201, 76, 0.4);
+    }
+    pre.codebox {
+      margin: 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--bg-app);
+      border: 1px solid var(--border);
+      color: var(--text-sec);
+      font-size: 11px;
+      overflow-x: auto;
+      user-select: all;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    .toolbar {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .input, .select {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 7px;
+      background: var(--bg-app);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 12px;
+      outline: none;
+    }
+    .input:focus, .select:focus { border-color: var(--accent); }
+
+    .table-wrap { max-height: 380px; overflow: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }
+    thead th {
+      position: sticky;
+      top: 0;
+      z-index: 5;
+      background: var(--bg-bar);
+      color: var(--text-muted);
+      font-weight: 500;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    tbody td { padding: 9px 12px; border-bottom: 1px solid var(--border); }
+    tbody tr:last-child td { border-bottom: 0; }
+    tbody tr:hover { background: var(--bg-hover); }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 9999px;
+      font-size: 11px;
+      font-weight: 500;
+      background: var(--bg-elevated);
+      color: var(--text-sec);
+      border: 1px solid var(--border);
+    }
+    .pill-warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(242, 201, 76, 0.35); }
+    .pill-ok { background: var(--ok-soft); color: var(--ok); border-color: rgba(76, 183, 130, 0.35); }
+
+    .result-box {
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      white-space: pre-line;
+    }
+    .result-ok { background: var(--ok-soft); border-color: rgba(76, 183, 130, 0.35); color: var(--ok); }
+    .result-err { background: var(--err-soft); border-color: rgba(229, 72, 77, 0.38); color: var(--err); }
+    .result-neutral { background: var(--bg-elevated); color: var(--text-sec); }
+
+    .extra-list {
+      padding: 12px 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      font-size: 12px;
+      color: var(--text-sec);
+    }
+
+    details summary { cursor: pointer; font-size: 12px; color: var(--text-sec); }
+    details[open] summary { color: var(--text); margin-bottom: 6px; }
+
+    @media (max-width: 720px) {
+      .metrics { grid-template-columns: 1fr; }
+      .metric-cell { border-right: 0; border-bottom: 1px solid var(--border); }
+      .metric-cell:last-child { border-bottom: 0; }
+      .main { padding: 14px; }
     }
   </style>
 </head>
-<body class="min-h-screen bg-slate-950 text-slate-100 antialiased selection:bg-blue-500 selection:text-white">
-  <div class="max-w-5xl mx-auto px-4 sm:px-6 py-6 sm:py-10 space-y-6">
+<body>
 
-    <!-- 상단 헤더 -->
-    <header class="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 sm:p-6 shadow-xl flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
-      <div class="space-y-1">
-        <div class="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-500/15 text-blue-400 border border-blue-500/30">
-          <span>세이브 · 모드 설정 이전 도구</span>
+  <!-- 상단 Linear 헤더 -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div id="brand-debug-trigger" style="display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;" title="NLL">
+          <svg width="22" height="22" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <rect x="1" y="1" width="62" height="62" rx="14" fill="#14161E" stroke="rgba(255,255,255,0.14)" stroke-width="2"/>
+            <rect x="14" y="15" width="7.5" height="34" rx="3.75" fill="#E2E6EF"/>
+            <path d="M21.5 19.5C21.5 16.5 25.1 15.1 27.1 17.3L42.8 34.4L42.8 45.2C42.8 48.2 39.2 49.6 37.2 47.4L21.5 30.3V19.5Z" fill="#5E6AD2"/>
+            <rect x="42.5" y="15" width="7.5" height="34" rx="3.75" fill="#E2E6EF"/>
+          </svg>
+          <span class="brand-title">NLL</span>
         </div>
-        <h1 class="text-xl sm:text-2xl font-bold text-white tracking-tight">
-          인터넷 창 세이브 · 모드 백업 · 복원 도구
-        </h1>
-        <p class="text-sm text-slate-400">
-          인터넷 창(크롬·엣지 등)의 세이브와 모드 설정을 백업하거나, 실행기에서 내보낸 백업을 브라우저 게임으로 복원합니다.
-        </p>
+        <span class="brand-sep">/</span>
+        <span class="brand-sub">브라우저 세이브 도구</span>
       </div>
-      <div class="flex flex-wrap items-center gap-2 shrink-0">
-        <button id="btn-rescan" type="button" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">
-          🔄 현재 인터넷 창 다시 찾기
-        </button>
-        <label for="file-upload-input" class="cursor-pointer px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">
-          📂 보관 중인 백업 파일 열기
-        </label>
-        <input id="file-upload-input" type="file" accept=".json,.txt,application/json,text/plain" class="hidden" />
-      </div>
-    </header>
 
-    <!-- 알림 배너 -->
-    <div id="status-banner" class="hidden rounded-xl px-4 py-3 text-sm font-medium border flex items-center justify-between gap-3">
+      <div class="actions">
+        <button id="btn-debug-toggle" type="button" class="btn btn-sm hidden" title="디버그 정보 표시 전환">디버그 OFF</button>
+        <button id="btn-rescan" type="button" class="btn btn-sm">다시 찾기</button>
+        <label for="file-upload-input" class="btn btn-sm">백업 파일 열기</label>
+        <input id="file-upload-input" type="file" accept=".json,.txt,application/json,text/plain" class="hidden" />
+        <button id="btn-theme-toggle" type="button" class="btn btn-ghost btn-sm" title="라이트/다크 전환">테마</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main">
+
+    <!-- 상태 배너 -->
+    <div id="status-banner" class="banner hidden">
       <span id="status-banner-text"></span>
-      <button id="btn-close-banner" type="button" class="text-xs opacity-75 hover:opacity-100">닫기 ✕</button>
+      <button id="btn-close-banner" type="button" class="btn btn-ghost btn-sm">닫기</button>
     </div>
 
-    <!-- 요약 카드 -->
-    <section class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-      <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5">
-        <div class="text-xs font-medium text-slate-400">선택된 데이터 항목</div>
-        <div class="mt-1 flex items-baseline gap-2">
-          <span id="stat-total-keys" class="text-2xl sm:text-3xl font-bold text-white">0개</span>
-          <span id="stat-all-keys-sub" class="text-xs text-slate-400">/ 전체 0개</span>
+    <!-- 일반 사용자용 상태 요약 카드 (기본 표시) -->
+    <section id="user-summary-card" class="surface">
+      <div class="row-item">
+        <div style="display:flex;align-items:center;gap:12px;min-width:0;">
+          <span id="user-summary-dot" style="width:10px;height:10px;border-radius:9999px;background:var(--text-muted);flex-shrink:0;"></span>
+          <div style="min-width:0;">
+            <div id="user-summary-title" class="row-title">브라우저 세이브를 확인하고 있습니다...</div>
+            <div id="user-summary-desc" class="row-desc">잠시만 기다려 주세요.</div>
+          </div>
         </div>
-        <div class="mt-2 text-xs text-slate-400">게임 진행 세이브 + 모든 모드 설정 포함</div>
-      </div>
-
-      <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5">
-        <div class="text-xs font-medium text-slate-400">백업 파일 예상 크기</div>
-        <div class="mt-1 flex items-baseline gap-2">
-          <span id="stat-total-size" class="text-2xl sm:text-3xl font-bold text-emerald-400">0 KB</span>
-        </div>
-        <div class="mt-2 text-xs text-slate-400">선택한 항목의 전체 용량</div>
-      </div>
-
-      <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4 sm:p-5">
-        <div class="text-xs font-medium text-slate-400">데이터 구성</div>
-        <div class="mt-1 flex items-baseline gap-2">
-          <span id="stat-split-info" class="text-lg sm:text-xl font-bold text-blue-400">대용량 0개 · 일반 0개</span>
-        </div>
-        <div class="mt-2 text-xs text-slate-400">런처에서 불러오면 바뀐 부분만 빠르게 자동 저장됨</div>
+        <span id="user-summary-size" class="pill mono" style="font-size:12px;">0 B</span>
       </div>
     </section>
 
-    <!-- 1. 백업 파일 내려받기 -->
-    <section class="bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
-      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <div class="space-y-1">
-          <h2 class="text-base sm:text-lg font-bold text-white">1. 백업 파일 내려받기</h2>
-          <p class="text-xs sm:text-sm text-slate-400">
-            아래 <b>💾 백업 파일 다운로드</b> 버튼을 눌러 파일을 저장한 뒤, 런처 화면의 <b>📂 백업 파일 불러오기</b>에서 선택해 주세요.
-          </p>
+    <!-- 디버그 전용 3분할 요약 지표 바 (기본 숨김) -->
+    <section id="debug-metrics-section" class="surface metrics hidden">
+      <div class="metric-cell">
+        <div class="metric-label">localStorage 항목</div>
+        <div class="metric-val">
+          <span id="stat-total-keys">0개</span>
+          <span id="stat-all-keys-sub" class="mono" style="font-size:12px;color:var(--text-sec);font-weight:400;">/ 전체 0개</span>
         </div>
+        <div class="metric-sub">게임 진행 세이브 및 설정</div>
+      </div>
 
-        <div class="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button id="btn-download-json" type="button" class="px-5 py-3 rounded-xl text-sm font-bold bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/25 transition flex items-center gap-2">
-            <span>💾 백업 파일 다운로드</span>
-          </button>
-          <button id="btn-copy-json" type="button" class="px-4 py-3 rounded-xl text-sm font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">
-            📋 내용 복사하기
-          </button>
+      <div class="metric-cell">
+        <div class="metric-label">선택된 데이터 크기</div>
+        <div class="metric-val" style="color:var(--ok);">
+          <span id="stat-total-size">0 B</span>
         </div>
+        <div class="metric-sub">내보내기 / 복원 대상 합계</div>
+      </div>
+
+      <div class="metric-cell">
+        <div class="metric-label">전체 스토리지 구성</div>
+        <div class="metric-val" style="font-size:15px;">
+          <span id="stat-split-info">대용량 0개 · 일반 0개</span>
+        </div>
+        <div id="stat-extra-storage" class="metric-sub">sessionStorage 0개 · IndexedDB 0개</div>
       </div>
     </section>
 
-    <!-- 항목이 0개로 나올 때의 안내 -->
-    <section id="empty-origin-helper" class="bg-amber-950/30 border border-amber-500/30 rounded-2xl p-5 space-y-3">
-      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+    <!-- 2-모드 탭 -->
+    <div class="tabs">
+      <button id="tab-btn-backup" type="button" class="tab-btn active">브라우저 → NLL 백업</button>
+      <button id="tab-btn-restore" type="button" class="tab-btn">NLL → 브라우저 복원</button>
+    </div>
+
+    <!-- 패널 1: 브라우저 → NLL 백업 -->
+    <section id="panel-backup" style="display:flex;flex-direction:column;gap:12px;">
+      <div class="surface">
+        <div class="row-item">
+          <div>
+            <div class="row-title">세이브 백업 파일 내려받기</div>
+            <div class="row-desc">현재 브라우저의 세이브를 하나의 파일로 저장합니다. 받은 파일을 NLL 실행기의 <b>백업 불러오기</b>에서 선택하세요.</div>
+          </div>
+          <div class="actions">
+            <button id="btn-copy-json" type="button" class="btn hidden">JSON 복사</button>
+            <button id="btn-download-json" type="button" class="btn btn-primary">세이브 백업 저장</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 오리진 분리 / 게임 탭 직접 추출 보조 카드 -->
+      <div id="empty-origin-helper" class="warn-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div>
+            <div id="helper-title" class="row-title">세이브가 보이지 않거나 다른 브라우저 탭에 있는 경우</div>
+            <div id="helper-desc" class="row-desc">
+              브라우저 보안상 게임 탭과 이 화면의 저장공간이 다르면 세이브가 비어 보일 수 있습니다. 원래 게임 화면에서 <b>F12 → 콘솔</b>을 열고 복사한 명령어를 붙여넣어 Enter를 누르세요.
+            </div>
+          </div>
+          <button id="btn-copy-oneliner" type="button" class="btn btn-warn">게임 탭용 백업 명령어 복사</button>
+        </div>
+        <details>
+          <summary>복사할 콘솔 명령어 보기</summary>
+          <pre id="oneliner-code" class="codebox mono">(() =&gt; { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(localStorage, null, 2)], {type: 'application/json'})); a.download = 'localstorage-backup.json'; a.click(); })()</pre>
+        </details>
+      </div>
+    </section>
+
+    <!-- 패널 2: NLL → 브라우저 복원 -->
+    <section id="panel-restore" class="surface hidden">
+      <div class="row-item">
         <div>
-          <h3 class="text-sm sm:text-base font-bold text-amber-300">
-            💡 혹시 현재 화면에서 찾은 항목이 0개로 나오나요?
-          </h3>
-          <p class="text-xs sm:text-sm text-amber-200/80 mt-0.5">
-            크롬·엣지 등 인터넷 창에서는 보안 설정상 파일마다 저장 공간이 따로 분리되어 있을 수 있습니다. 이 경우 <b>원래 게임을 플레이하던 인터넷 창 탭에서 <kbd class="px-1.5 py-0.5 bg-slate-800 rounded text-amber-100">F12</kbd>를 눌러 콘솔(Console) 창</b>을 열고 아래 <b>비상용 자동 백업 명령어</b>를 붙여넣은 뒤 Enter를 누르면 백업 파일이 바로 내려받아집니다.
-          </p>
+          <div class="row-title">NLL 백업을 현재 브라우저 저장소에 복원</div>
+          <div class="row-desc">상단의 <b>백업 파일 열기</b>로 JSON을 선택한 뒤 아래 목록에서 원하는 항목을 골라 복원하세요. 복원 전 게임 탭은 닫아 두세요.</div>
+          <div id="restore-source" class="row-desc" style="color:var(--accent);margin-top:6px;" role="status">복원할 JSON 백업 파일을 먼저 열어 주세요.</div>
         </div>
-        <div class="flex items-center gap-2 shrink-0">
-          <button id="btn-copy-oneliner" type="button" class="px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-500 hover:bg-amber-400 text-slate-950 transition">
-            📋 비상용 자동 백업 명령어 복사
-          </button>
+        <div class="actions">
+          <label for="file-upload-input" class="btn">복원할 파일 열기</label>
+          <button id="btn-restore-storage" type="button" disabled class="btn btn-primary">선택한 항목 복원</button>
         </div>
       </div>
-      <pre id="oneliner-code" class="bg-slate-950 border border-slate-800 rounded-xl p-3 text-xs text-emerald-300 overflow-x-auto custom-scrollbar select-all">(() =&gt; { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(localStorage, null, 2)], {type: 'application/json'})); a.download = 'localstorage-backup.json'; a.click(); })()</pre>
-    </section>
 
-    <!-- 실행기 백업을 브라우저 게임으로 복원 -->
-    <section class="bg-slate-900 border border-emerald-500/30 rounded-2xl p-5 sm:p-6 space-y-3">
-      <h2 class="text-base sm:text-lg font-bold text-white">2. 실행기 세이브를 인터넷 창으로 가져가기</h2>
-      <ol class="list-decimal pl-5 space-y-1 text-xs sm:text-sm text-slate-300">
-        <li>런처의 <b>현재 세이브 백업 저장</b>으로 JSON 파일을 내보냅니다.</li>
-        <li>게임을 플레이하던 브라우저에서 이 도구를 엽니다. 게임 탭은 닫고, 기존 세이브도 먼저 백업해 두세요.</li>
-        <li><b>복원할 백업 파일 열기</b>로 JSON 파일을 선택하고, 아래 목록에서 복원할 항목을 체크합니다.</li>
-        <li><b>선택한 항목을 로컬 저장소에 복원</b>을 누릅니다. 완료 후 원래 게임을 다시 여세요.</li>
-      </ol>
-      <div class="flex flex-wrap items-center gap-2.5">
-        <label for="file-upload-input" class="cursor-pointer px-4 py-3 rounded-xl text-sm font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">📂 복원할 백업 파일 열기</label>
-        <button id="btn-restore-storage" type="button" disabled class="px-4 py-3 rounded-xl text-sm font-bold bg-emerald-700 hover:bg-emerald-600 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-white transition">↩ 선택한 항목을 로컬 저장소에 복원</button>
+      <div style="padding:0 16px 16px;display:flex;flex-direction:column;gap:10px;">
+        <div id="restore-result" hidden role="status" aria-live="polite" class="result-box"></div>
+        <details>
+          <summary>게임에서 복원한 세이브가 보이지 않을 때 (게임 탭에서 직접 복원)</summary>
+          <p class="row-desc" style="margin:6px 0 8px;">브라우저 정책상 도구와 게임 탭이 서로 다른 저장공간을 쓰고 있다면, 원래 게임 화면에서 <b>F12 → 콘솔</b>을 열고 아래 복원 명령어를 실행해 파일을 선택하세요.</p>
+          <button id="btn-copy-restore-command" type="button" class="btn btn-sm">게임 탭 복원 명령어 복사</button>
+        </details>
       </div>
-      <div id="restore-result" hidden role="status" aria-live="polite" class="whitespace-pre-line rounded-xl border px-4 py-3 text-sm"></div>
-      <p id="restore-source" class="text-xs text-emerald-300" role="status">복원할 JSON 백업 파일을 먼저 열어 주세요.</p>
-      <p class="text-xs text-slate-400">현재 브라우저의 로컬 저장소에 선택한 항목만 덮어씁니다. 용량 제한으로 실패하면 변경한 값을 되돌립니다.</p>
-      <details class="text-xs text-slate-400 space-y-2">
-        <summary class="cursor-pointer">게임에서 복원한 세이브가 보이지 않을 때</summary>
-        <p>브라우저 설정에 따라 이 도구와 게임의 저장 공간이 분리될 수 있습니다. 이때는 원래 게임의 타이틀 화면에서 <b>F12 → 콘솔(Console)</b>을 열고 아래 명령어를 붙여넣은 뒤 Enter를 누르세요. 표시되는 복원 창에서 JSON 파일을 선택하면 됩니다.</p>
-        <button id="btn-copy-restore-command" type="button" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">📋 게임 탭 복원 명령어 복사</button>
-      </details>
     </section>
 
-    <!-- 3. 찾은 세이브 및 모드 설정 목록 -->
-    <section class="bg-slate-900 border border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
-      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div class="space-y-0.5">
-          <h2 class="text-base sm:text-lg font-bold text-white">3. 찾은 세이브 · 모드 설정 목록</h2>
-          <p class="text-xs text-slate-400">체크한 항목만 백업하거나 복원합니다.</p>
+    <!-- 디버그 전용 데이터 목록 카드 (기본 숨김) -->
+    <section id="debug-data-section" class="surface hidden">
+      <div class="toolbar">
+        <div>
+          <div class="row-title">스캔된 데이터 목록 (디버그)</div>
+          <div class="row-desc">체크한 <span class="mono">localStorage</span> 항목과 아래의 <span class="mono">sessionStorage · IndexedDB</span>가 함께 처리됩니다.</div>
         </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          <input id="input-search" type="text" placeholder="데이터 키(Key) 검색..." class="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-blue-500" />
-          <select id="select-category" class="px-3 py-1.5 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-200 focus:outline-none focus:border-blue-500">
+        <div class="controls">
+          <input id="input-search" type="text" placeholder="키 이름 검색..." class="input" />
+          <select id="select-category" class="select">
             <option value="all">모든 크기</option>
-            <option value="large">32KB 이상 (대용량 세이브)</option>
-            <option value="inline">32KB 미만 (일반 저장)</option>
+            <option value="large">32KB 이상 (대용량)</option>
+            <option value="inline">32KB 미만 (일반)</option>
           </select>
-          <button id="btn-select-all" type="button" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300">전체 선택</button>
-          <button id="btn-deselect-ui" type="button" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-300">전체 선택 해제</button>
+          <button id="btn-select-all" type="button" class="btn btn-sm">전체 선택</button>
+          <button id="btn-deselect-ui" type="button" class="btn btn-sm">선택 해제</button>
         </div>
       </div>
 
-      <div class="overflow-x-auto custom-scrollbar border border-slate-800 rounded-xl max-h-96">
-        <table class="w-full text-left border-collapse text-xs sm:text-sm">
-          <thead class="bg-slate-950 text-slate-400 sticky top-0 z-10 border-b border-slate-800">
+      <div class="table-wrap">
+        <table>
+          <thead>
             <tr>
-              <th class="py-2.5 px-3 w-10 text-center">포함</th>
-              <th class="py-2.5 px-3">데이터 키 (Key)</th>
-              <th class="py-2.5 px-3">저장 방식</th>
-              <th class="py-2.5 px-3 text-right">크기</th>
+              <th style="width:52px;text-align:center;">포함</th>
+              <th>데이터 키 (Key)</th>
+              <th style="width:180px;">유형</th>
+              <th style="width:110px;text-align:right;">크기</th>
             </tr>
           </thead>
-          <tbody id="keys-table-body" class="divide-y divide-slate-800/70">
-          </tbody>
+          <tbody id="keys-table-body"></tbody>
         </table>
       </div>
+
+      <div id="extra-storage-panel" class="extra-list"></div>
     </section>
 
-  </div>
+  </main>
 
   <script>
     (function () {
       'use strict';
 
-      const LARGE_ITEM_THRESHOLD = 32 * 1024; // 32KB 이상 대용량 데이터
-
-      // 상태 관리
-      let rawEntries = Object.create(null); // key -> string value
+      const LARGE_ITEM_THRESHOLD = 32 * 1024;
+      let rawEntries = Object.create(null);
+      let sessionEntries = Object.create(null);
+      let indexedDbDatabases = [];
       let selectedKeys = new Set();
       let searchQuery = '';
       let categoryFilter = 'all';
       let loadedBackup = false;
       let backupLabel = '';
       let restoring = false;
+      let currentTab = 'backup';
+      let debugUnlocked = false;
+      let debugMode = false;
+      let logoTapCount = 0;
+      let logoTapTimer = null;
 
-      // DOM 요소
+      try {
+        if (typeof location !== 'undefined' && /[?&]debug=1\b/.test(location.search || '')) {
+          debugUnlocked = true;
+          debugMode = true;
+        }
+      } catch (_) {}
+
       const statTotalKeys = document.getElementById('stat-total-keys');
       const statAllKeysSub = document.getElementById('stat-all-keys-sub');
       const statTotalSize = document.getElementById('stat-total-size');
       const statSplitInfo = document.getElementById('stat-split-info');
+      const statExtraStorage = document.getElementById('stat-extra-storage');
+      const extraStoragePanel = document.getElementById('extra-storage-panel');
       const keysTableBody = document.getElementById('keys-table-body');
       const statusBanner = document.getElementById('status-banner');
       const statusBannerText = document.getElementById('status-banner-text');
-
       const inputSearch = document.getElementById('input-search');
       const selectCategory = document.getElementById('select-category');
 
-      function showToast(message, isError) {
-        statusBanner.classList.remove(
-          'hidden',
-          'bg-emerald-950/60',
-          'border-emerald-500/40',
-          'text-emerald-200',
-          'bg-rose-950/60',
-          'border-rose-500/40',
-          'text-rose-200'
-        );
-        if (isError) {
-          statusBanner.classList.add('bg-rose-950/60', 'border-rose-500/40', 'text-rose-200');
-        } else {
-          statusBanner.classList.add('bg-emerald-950/60', 'border-emerald-500/40', 'text-emerald-200');
+      function setHidden(el, hide) {
+        if (!el) return;
+        if (hide) el.classList.add('hidden');
+        else el.classList.remove('hidden');
+      }
+
+      function applyDebugVisibility() {
+        const btnDbg = document.getElementById('btn-debug-toggle');
+        const userCard = document.getElementById('user-summary-card');
+        const metrics = document.getElementById('debug-metrics-section');
+        const dataSec = document.getElementById('debug-data-section');
+        const copyJsonBtn = document.getElementById('btn-copy-json');
+
+        setHidden(btnDbg, !(debugUnlocked || debugMode));
+        if (btnDbg) {
+          btnDbg.textContent = debugMode ? '디버그 ON' : '디버그 OFF';
+          if (debugMode) btnDbg.classList.add('btn-warn');
+          else btnDbg.classList.remove('btn-warn');
         }
+        setHidden(userCard, debugMode);
+        setHidden(metrics, !debugMode);
+        setHidden(dataSec, !debugMode);
+        setHidden(copyJsonBtn, !debugMode);
+      }
+
+      function toggleDebugMode(unlock = false) {
+        if (unlock) debugUnlocked = true;
+        debugMode = !debugMode;
+        applyDebugVisibility();
+        showToast(debugMode ? '디버그 모드를 켰습니다. 세부 저장소와 키 목록이 표시됩니다.' : '일반 사용자 화면으로 돌아왔습니다.', false);
+      }
+
+      function switchTab(tab) {
+        currentTab = tab;
+        const bBtn = document.getElementById('tab-btn-backup');
+        const rBtn = document.getElementById('tab-btn-restore');
+        const pBackup = document.getElementById('panel-backup');
+        const pRestore = document.getElementById('panel-restore');
+        if (tab === 'restore') {
+          bBtn?.classList.remove('active');
+          rBtn?.classList.add('active');
+          setHidden(pBackup, true);
+          setHidden(pRestore, false);
+        } else {
+          rBtn?.classList.remove('active');
+          bBtn?.classList.add('active');
+          setHidden(pRestore, true);
+          setHidden(pBackup, false);
+        }
+      }
+
+      function showToast(message, isError) {
+        statusBanner.classList.remove('hidden', 'banner-ok', 'banner-err');
+        statusBanner.classList.add(isError ? 'banner-err' : 'banner-ok');
         statusBannerText.textContent = message;
       }
 
@@ -242,37 +616,48 @@
       }
 
       function formatSize(chars) {
-        if (chars >= 1024 * 1024) {
-          return (chars / (1024 * 1024)).toFixed(2) + ' MB';
-        }
-        if (chars >= 1024) {
-          return (chars / 1024).toFixed(1) + ' KB';
-        }
+        if (chars >= 1024 * 1024) return (chars / (1024 * 1024)).toFixed(2) + ' MB';
+        if (chars >= 1024) return (chars / 1024).toFixed(1) + ' KB';
         return chars + ' B';
       }
 
-      function scanBrowserStorage() {
+      async function scanBrowserStorage() {
+        if (window.NllStorageBundle?.captureAllStorage) {
+          try {
+            const bundle = await window.NllStorageBundle.captureAllStorage(window, { source: 'browser-extractor' });
+            loadBundleObject(bundle, '현재 인터넷 창', false);
+            return;
+          } catch (err) {
+            console.error('captureAllStorage failed:', err);
+            showToast('전체 스토리지 스캔 중 오류가 발생했습니다: ' + (err?.message || err), true);
+          }
+        }
         const result = Object.create(null);
         try {
           const storage = window.localStorage;
           if (storage && storage.length > 0) {
             for (let i = 0; i < storage.length; i++) {
               const k = storage.key(i);
-              if (k !== null) {
-                result[k] = String(storage.getItem(k) || '');
-              }
+              if (k !== null) result[k] = String(storage.getItem(k) || '');
             }
           }
         } catch (err) {
-          showToast(
-            '인터넷 창 저장 공간 접근이 차단되어 있습니다. 보관 중인 파일 열기 또는 비상용 자동 백업 명령어를 이용해 주세요.',
-            true
-          );
+          showToast('인터넷 창 저장 공간 접근이 차단되어 있습니다. 보관 중인 파일 열기 또는 콘솔 전체 백업 명령어를 이용해 주세요.', true);
         }
         loadEntriesObject(result, '현재 인터넷 창');
       }
 
-      function loadEntriesObject(obj, sourceLabel, fromBackup = false) {
+      function loadBundleObject(bundle, sourceLabel, fromBackup = false) {
+        sessionEntries = Object.assign(Object.create(null), bundle.sessionStorage || {});
+        indexedDbDatabases = Array.isArray(bundle.indexedDB) ? bundle.indexedDB : [];
+        loadEntriesObject(bundle.localStorage || {}, sourceLabel, fromBackup, true);
+      }
+
+      function loadEntriesObject(obj, sourceLabel, fromBackup = false, keepExtra = false) {
+        if (!keepExtra) {
+          sessionEntries = Object.create(null);
+          indexedDbDatabases = [];
+        }
         rawEntries = Object.create(null);
         loadedBackup = fromBackup;
         backupLabel = fromBackup ? sourceLabel : '';
@@ -281,10 +666,19 @@
           rawEntries[k] = typeof v === 'string' ? v : JSON.stringify(v);
           selectedKeys.add(k);
         }
+        if (fromBackup) switchTab('restore');
         renderAll();
+
         const count = Object.keys(rawEntries).length;
-        if (count > 0) {
-          showToast(`${sourceLabel}에서 총 ${count}개의 세이브·설정 항목을 찾았습니다.`, false);
+        const sCount = Object.keys(sessionEntries).length;
+        const dbCount = indexedDbDatabases.length;
+
+        if (count > 0 || sCount > 0 || dbCount > 0) {
+          if (debugMode) {
+            showToast(`${sourceLabel}에서 localStorage ${count}개, sessionStorage ${sCount}개, IndexedDB ${dbCount}개를 찾았습니다.`, false);
+          } else {
+            showToast(fromBackup ? `${sourceLabel} 백업 파일을 불러왔습니다.` : `${sourceLabel}에서 세이브를 찾았습니다. 아래 버튼으로 백업을 저장하세요.`, false);
+          }
         }
       }
 
@@ -297,43 +691,112 @@
         return out;
       }
 
-      function renderAll() {
-        const allKeys = Object.keys(rawEntries).sort((a, b) => {
-          return rawEntries[b].length - rawEntries[a].length;
-        });
+      function buildBundleExportObject() {
+        const local = buildExportObject();
+        return {
+          __nllBackupVersion: 2,
+          exportedAt: Date.now(),
+          source: 'browser-extractor',
+          localStorage: local,
+          sessionStorage: Object.assign({}, sessionEntries),
+          indexedDB: indexedDbDatabases,
+        };
+      }
 
+      function renderAll() {
+        const allKeys = Object.keys(rawEntries).sort((a, b) => rawEntries[b].length - rawEntries[a].length);
         let selectedCount = 0;
         let finalSelectedChars = 0;
         let largeCount = 0;
         let smallCount = 0;
 
         for (const k of allKeys) {
-          const isChecked = selectedKeys.has(k);
-          if (isChecked) {
+          if (selectedKeys.has(k)) {
             selectedCount++;
             const len = rawEntries[k].length;
             finalSelectedChars += len;
-            if (len >= LARGE_ITEM_THRESHOLD) {
-              largeCount++;
-            } else {
-              smallCount++;
-            }
+            if (len >= LARGE_ITEM_THRESHOLD) largeCount++;
+            else smallCount++;
           }
         }
+
+        const totalRecords = indexedDbDatabases.reduce(
+          (acc, db) => acc + (db.stores || []).reduce((sAcc, st) => sAcc + (st.records || []).length, 0),
+          0
+        );
 
         statTotalKeys.textContent = `${selectedCount}개`;
         statAllKeysSub.textContent = `/ 전체 ${allKeys.length}개`;
         statTotalSize.textContent = formatSize(finalSelectedChars);
         statSplitInfo.textContent = `대용량 ${largeCount}개 · 일반 ${smallCount}개`;
-        document.getElementById('btn-restore-storage').disabled = restoring || !loadedBackup || selectedCount === 0;
+        if (statExtraStorage) {
+          const dbNames = indexedDbDatabases.map(d => d.name).join(', ');
+          statExtraStorage.textContent = `sessionStorage ${Object.keys(sessionEntries).length}개 · IndexedDB ${indexedDbDatabases.length}개(${totalRecords}건${dbNames ? ': ' + dbNames : ''})`;
+        }
+
+        const hasExtra = Object.keys(sessionEntries).length > 0 || indexedDbDatabases.length > 0;
+        const helper = document.getElementById('empty-origin-helper');
+        if (helper) {
+          if (allKeys.length === 0 && !hasExtra) helper.classList.add('alert');
+          else helper.classList.remove('alert');
+        }
+
+        const uDot = document.getElementById('user-summary-dot');
+        const uTitle = document.getElementById('user-summary-title');
+        const uDesc = document.getElementById('user-summary-desc');
+        const uSize = document.getElementById('user-summary-size');
+        if (uTitle && uDesc && uSize && uDot) {
+          uSize.textContent = formatSize(finalSelectedChars);
+          if (loadedBackup) {
+            uDot.style.background = 'var(--accent)';
+            uTitle.textContent = '백업 파일을 열었습니다';
+            uDesc.textContent = `${backupLabel} · 아래의 '선택한 항목 복원'을 눌러 브라우저에 적용할 수 있습니다.`;
+          } else if (allKeys.length > 0 || hasExtra) {
+            uDot.style.background = 'var(--ok)';
+            uTitle.textContent = '브라우저 세이브를 찾았습니다';
+            uDesc.textContent = '아래의 세이브 백업 저장을 눌러 파일로 저장한 뒤, NLL 실행기의 백업 불러오기에서 선택하세요.';
+          } else {
+            uDot.style.background = 'var(--warn)';
+            uTitle.textContent = '이 창에서 세이브를 찾지 못했습니다';
+            uDesc.textContent = '게임과 다른 주소에서 열렸을 수 있습니다. 아래의 게임 탭용 백업 명령어를 사용해 주세요.';
+          }
+        }
+        applyDebugVisibility();
+
+        document.getElementById('btn-restore-storage').disabled = restoring || !loadedBackup || (selectedCount === 0 && !hasExtra);
         document.getElementById('restore-source').textContent = loadedBackup
           ? `${backupLabel} · 복원할 항목 ${selectedCount}개 선택됨`
           : '복원할 JSON 백업 파일을 먼저 열어 주세요.';
 
-        // 목록 렌더링
-        keysTableBody.innerHTML = '';
+        if (extraStoragePanel) {
+          extraStoragePanel.replaceChildren();
+          const sKeys = Object.keys(sessionEntries);
+          const summarySpan = document.createElement('span');
+          summarySpan.textContent = '추가 저장소:';
+          extraStoragePanel.appendChild(summarySpan);
+          if (!sKeys.length && !indexedDbDatabases.length) {
+            const none = document.createElement('span');
+            none.textContent = '감지된 sessionStorage / IndexedDB 없음';
+            extraStoragePanel.appendChild(none);
+          } else {
+            if (sKeys.length) {
+              const p = document.createElement('span');
+              p.className = 'pill';
+              p.textContent = `sessionStorage (${sKeys.length}개)`;
+              extraStoragePanel.appendChild(p);
+            }
+            for (const db of indexedDbDatabases) {
+              const recs = (db.stores || []).reduce((n, st) => n + (st.records || []).length, 0);
+              const p = document.createElement('span');
+              p.className = 'pill pill-ok';
+              p.textContent = `IDB: ${db.name} (${recs}건)`;
+              extraStoragePanel.appendChild(p);
+            }
+          }
+        }
 
-        const filtered = allKeys.filter((k) => {
+        keysTableBody.innerHTML = '';
+        const filtered = allKeys.filter(k => {
           const isLarge = isLargeKeyItem(k);
           if (categoryFilter === 'large' && !isLarge) return false;
           if (categoryFilter === 'inline' && isLarge) return false;
@@ -343,47 +806,44 @@
 
         if (filtered.length === 0) {
           const tr = document.createElement('tr');
-          tr.innerHTML = `<td colspan="4" class="py-8 text-center text-slate-400">현재 화면에서 찾은 데이터가 없습니다. 상단의 '현재 인터넷 창 다시 찾기' 또는 '보관 중인 백업 파일 열기'를 이용해 주세요.</td>`;
+          tr.innerHTML = `<td colspan="4" style="padding:28px;text-align:center;color:var(--text-sec);">표시할 데이터가 없습니다. 상단의 '다시 스캔' 또는 '백업 파일 열기'를 이용하세요.</td>`;
           keysTableBody.appendChild(tr);
           return;
         }
 
         for (const k of filtered) {
-          const len = rawEntries[k].length;
+          const val = rawEntries[k];
+          const len = val.length;
           const isLarge = len >= LARGE_ITEM_THRESHOLD;
           const isChecked = selectedKeys.has(k);
 
           const tr = document.createElement('tr');
-          tr.className = 'hover:bg-slate-800/40 transition';
-
           const tdCheck = document.createElement('td');
-          tdCheck.className = 'py-2.5 px-3 text-center';
+          tdCheck.style.textAlign = 'center';
           const chk = document.createElement('input');
           chk.type = 'checkbox';
           chk.checked = isChecked;
-          chk.className = 'h-4 w-4 rounded border-slate-600 text-blue-600 bg-slate-900 cursor-pointer';
+          chk.style.cursor = 'pointer';
           chk.addEventListener('change', () => {
-            if (chk.checked) {
-              selectedKeys.add(k);
-            } else {
-              selectedKeys.delete(k);
-            }
+            if (chk.checked) selectedKeys.add(k);
+            else selectedKeys.delete(k);
             renderAll();
           });
           tdCheck.appendChild(chk);
 
           const tdKey = document.createElement('td');
-          tdKey.className = 'py-2.5 px-3 font-mono text-xs text-slate-200 break-all';
+          tdKey.className = 'mono';
+          tdKey.style.wordBreak = 'break-all';
           tdKey.textContent = k;
 
           const tdMode = document.createElement('td');
-          tdMode.className = 'py-2.5 px-3 text-xs';
           tdMode.innerHTML = isLarge
-            ? '<span class="text-amber-300 font-semibold">32KB↑ 대용량 원문 저장</span>'
-            : '<span class="text-slate-400">일반 저장</span>';
+            ? '<span class="pill" style="color:var(--warn);">32KB↑ 대용량</span>'
+            : '<span class="pill">일반</span>';
 
           const tdSize = document.createElement('td');
-          tdSize.className = 'py-2.5 px-3 text-right font-mono text-xs text-slate-300';
+          tdSize.className = 'mono';
+          tdSize.style.textAlign = 'right';
           tdSize.textContent = formatSize(len);
 
           tr.appendChild(tdCheck);
@@ -394,133 +854,95 @@
         }
       }
 
-      // 이벤트 리스너
-      document.getElementById('btn-close-banner').addEventListener('click', () => {
-        statusBanner.classList.add('hidden');
-      });
-
-      document.getElementById('btn-rescan').addEventListener('click', () => {
-        scanBrowserStorage();
-      });
-
-      function showExtractorBackdrop(titleText, subText, mode = 'loading', badgeText = '백업 작업 중', progress = null) {
-        if (!document.getElementById('__ext-backdrop-style')) {
-          const st = document.createElement('style');
-          st.id = '__ext-backdrop-style';
-          st.textContent = `
-            @keyframes __ext_spin { 100% { transform: rotate(360deg); } }
-            @keyframes __ext_dash {
-              0% { stroke-dasharray: 1, 150; stroke-dashoffset: 0; }
-              50% { stroke-dasharray: 90, 150; stroke-dashoffset: -35; }
-              100% { stroke-dasharray: 90, 150; stroke-dashoffset: -124; }
-            }
-            @keyframes __ext_slide {
-              0% { transform: translateX(-100%); }
-              100% { transform: translateX(250%); }
-            }
-          `;
-          document.head.appendChild(st);
+      document.getElementById('tab-btn-backup')?.addEventListener('click', () => switchTab('backup'));
+      document.getElementById('tab-btn-restore')?.addEventListener('click', () => switchTab('restore'));
+      document.getElementById('btn-debug-toggle')?.addEventListener('click', () => toggleDebugMode(false));
+      document.getElementById('brand-debug-trigger')?.addEventListener('click', () => {
+        logoTapCount++;
+        clearTimeout(logoTapTimer);
+        logoTapTimer = setTimeout(() => { logoTapCount = 0; }, 1500);
+        if (logoTapCount >= 5) {
+          logoTapCount = 0;
+          clearTimeout(logoTapTimer);
+          toggleDebugMode(true);
         }
+      });
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('keydown', e => {
+          if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'd') {
+            e.preventDefault();
+            toggleDebugMode(true);
+          }
+        });
+      }
+      document.getElementById('btn-theme-toggle')?.addEventListener('click', () => {
+        const root = document.documentElement;
+        root.setAttribute('data-theme', root.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
+      });
+
+      document.getElementById('btn-close-banner').addEventListener('click', () => statusBanner.classList.add('hidden'));
+      document.getElementById('btn-rescan').addEventListener('click', () => scanBrowserStorage());
+
+      function showExtractorBackdrop(titleText, subText, mode = 'loading', badgeText = '백업 작업 중') {
         let el = document.getElementById('__ext-saving-backdrop');
         if (!el) {
           el = document.createElement('div');
           el.id = '__ext-saving-backdrop';
-          el.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483647;background:rgba(6,10,19,0.88);backdrop-filter:blur(10px);display:flex;align-items:center;justify-content:center;user-select:none;transition:opacity 0.2s ease;opacity:1;';
+          el.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483647;background:rgba(8,9,10,0.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;user-select:none;';
           el.innerHTML = `
-            <div id="__ext-card" style="background:linear-gradient(145deg,#0f172a 0%,#1e293b 100%);border:1px solid rgba(59,130,246,0.45);border-radius:22px;padding:32px 40px;box-shadow:0 25px 60px rgba(0,0,0,0.8);display:flex;flex-direction:column;align-items:center;gap:15px;min-width:340px;max-width:90vw;text-align:center;">
-              <div id="__ext-badge" style="font-size:11px;font-weight:700;padding:4px 11px;border-radius:9999px;background:rgba(59,130,246,0.16);color:#93c5fd;border:1px solid rgba(59,130,246,0.35);"></div>
-              <svg id="__ext-spinner" viewBox="0 0 50 50" style="width:56px;height:56px;animation:__ext_spin 1.5s linear infinite;">
-                <circle cx="25" cy="25" r="20" fill="none" stroke="rgba(148,163,184,0.2)" stroke-width="4.5"></circle>
-                <circle cx="25" cy="25" r="20" fill="none" stroke="#3b82f6" stroke-width="4.5" stroke-linecap="round" style="animation:__ext_dash 1.35s ease-in-out infinite;"></circle>
-              </svg>
-              <div id="__ext-check" style="width:56px;height:56px;border-radius:9999px;background:rgba(16,185,129,0.18);border:2px solid rgba(52,211,153,0.65);color:#34d399;display:none;align-items:center;justify-content:center;font-size:28px;font-weight:800;">✓</div>
-              <div id="__ext-title" style="font-size:18px;font-weight:700;color:#f8fafc;"></div>
-              <div id="__ext-sub" style="font-size:13px;font-weight:500;color:#94a3b8;line-height:1.55;max-width:380px;"></div>
-              <div style="width:100%;height:5px;background:rgba(30,41,59,0.95);border-radius:9999px;overflow:hidden;margin-top:4px;">
-                <div id="__ext-bar" style="width:45%;height:100%;background:linear-gradient(90deg,#3b82f6,#60a5fa,#34d399);border-radius:9999px;animation:__ext_slide 1.25s ease-in-out infinite;"></div>
-              </div>
+            <div style="background:#121316;border:1px solid rgba(255,255,255,0.12);border-radius:14px;padding:26px 32px;box-shadow:0 24px 64px rgba(0,0,0,0.72);display:flex;flex-direction:column;align-items:center;gap:12px;min-width:300px;max-width:90vw;text-align:center;">
+              <div id="__ext-badge" style="font-size:11px;font-weight:600;padding:3px 10px;border-radius:9999px;background:rgba(94,106,210,0.16);color:#9ca4ff;border:1px solid rgba(94,106,210,0.35);"></div>
+              <div id="__ext-title" style="font-size:15px;font-weight:600;color:#f7f8f8;"></div>
+              <div id="__ext-sub" style="font-size:12px;color:#8a8f98;line-height:1.5;max-width:340px;"></div>
             </div>
           `;
           document.body.appendChild(el);
         }
-        el.style.opacity = '1';
         const badgeEl = document.getElementById('__ext-badge');
-        const spinnerEl = document.getElementById('__ext-spinner');
-        const checkEl = document.getElementById('__ext-check');
         const titleEl = document.getElementById('__ext-title');
         const subEl = document.getElementById('__ext-sub');
-        const barEl = document.getElementById('__ext-bar');
-        if (badgeEl) badgeEl.textContent = badgeText;
-        if (titleEl) titleEl.textContent = titleText;
-        if (subEl) subEl.textContent = subText;
-        if (mode === 'success') {
-          if (spinnerEl) spinnerEl.style.display = 'none';
-          if (checkEl) checkEl.style.display = 'flex';
-          if (barEl) { barEl.style.animation = 'none'; barEl.style.width = '100%'; barEl.style.background = '#10b981'; }
-        } else {
-          if (spinnerEl) spinnerEl.style.display = 'block';
-          if (checkEl) checkEl.style.display = 'none';
-          if (barEl) {
-            if (typeof progress === 'number') {
-              barEl.style.animation = 'none';
-              barEl.style.width = `${Math.max(5, Math.min(100, Math.round(progress)))}%`;
-            } else {
-              barEl.style.width = '45%';
-              barEl.style.animation = '__ext_slide 1.25s ease-in-out infinite';
-            }
-            barEl.style.background = 'linear-gradient(90deg,#3b82f6,#60a5fa,#34d399)';
+        if (badgeEl) {
+          badgeEl.textContent = badgeText;
+          if (mode === 'success') {
+            badgeEl.style.background = 'rgba(76,183,130,0.16)';
+            badgeEl.style.color = '#4cb782';
+            badgeEl.style.borderColor = 'rgba(76,183,130,0.38)';
           }
         }
+        if (titleEl) titleEl.textContent = titleText;
+        if (subEl) subEl.textContent = subText;
       }
 
       function hideExtractorBackdrop() {
         const el = document.getElementById('__ext-saving-backdrop');
-        if (!el) return;
-        el.style.opacity = '0';
-        setTimeout(() => { try { el.remove(); } catch (_) {} }, 200);
+        if (el) el.remove();
       }
 
       function showRestoreResult(message, mode = 'success') {
         const result = document.getElementById('restore-result');
-        const colors = mode === 'error'
-          ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
-          : mode === 'cancelled'
-          ? 'bg-slate-800 border-slate-700 text-slate-200'
-          : 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200';
-        result.className = 'whitespace-pre-line rounded-xl border px-4 py-3 text-sm ' + colors;
+        const cls = mode === 'error' ? 'result-err' : mode === 'cancelled' ? 'result-neutral' : 'result-ok';
+        result.className = 'result-box ' + cls;
         result.textContent = message;
         result.hidden = false;
       }
 
-      document.getElementById('file-upload-input').addEventListener('change', async (e) => {
+      document.getElementById('file-upload-input').addEventListener('change', async e => {
         const file = e.target.files && e.target.files[0];
         if (!file) return;
         document.getElementById('restore-result').hidden = true;
         document.getElementById('restore-result').textContent = '';
         loadedBackup = false;
         renderAll();
-        const t0 = Date.now();
-        showExtractorBackdrop(
-          '백업 파일 읽어오는 중...',
-          `선택한 백업 파일(${file.name})의 데이터를 읽고 있습니다. 잠시만 기다려 주세요.`,
-          'loading',
-          '백업 파일 열기'
-        );
-        await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 60)));
+        showExtractorBackdrop('백업 파일 읽는 중...', `${file.name} 데이터를 확인하고 있습니다.`, 'loading', '파일 열기');
+        await new Promise(r => requestAnimationFrame(() => setTimeout(r, 40)));
         try {
           const text = await file.text();
           if (!window.BrowserStorageRestore) throw new Error('browser-storage-restore.js 파일을 읽지 못했습니다.');
-          const parsed = window.BrowserStorageRestore.parseBackup(text);
-          loadEntriesObject(parsed, `파일(${file.name})`, true);
-          const elapsed = Date.now() - t0;
-          if (elapsed < 400) await new Promise((r) => setTimeout(r, 400 - elapsed));
-          showExtractorBackdrop(
-            '백업 파일 불러오기 완료!',
-            `총 ${Object.keys(parsed).length}개의 세이브·설정 항목을 불러왔습니다.`,
-            'success',
-            '불러오기 완료 ✓'
-          );
-          await new Promise((r) => setTimeout(r, 450));
+          const full = window.BrowserStorageRestore.parseFullBackup(text);
+          loadBundleObject(full, `파일(${file.name})`, true);
+          const loadedCount = Object.keys(full.localStorage).length + Object.keys(full.sessionStorage).length;
+          showExtractorBackdrop('불러오기 완료', `총 ${loadedCount}개 항목과 IndexedDB ${full.indexedDB.length}개를 읽었습니다.`, 'success', '완료');
+          await new Promise(r => setTimeout(r, 280));
         } catch (err) {
           showToast(`파일 읽기 오류: ${err.message}`, true);
         } finally {
@@ -529,85 +951,35 @@
         e.target.value = '';
       });
 
-      inputSearch.addEventListener('input', () => {
-        searchQuery = inputSearch.value.trim();
-        renderAll();
-      });
-
-      selectCategory.addEventListener('change', () => {
-        categoryFilter = selectCategory.value;
-        renderAll();
-      });
-
-      document.getElementById('btn-select-all').addEventListener('click', () => {
-        for (const k of Object.keys(rawEntries)) {
-          selectedKeys.add(k);
-        }
-        renderAll();
-      });
-
-      document.getElementById('btn-deselect-ui').addEventListener('click', () => {
-        selectedKeys.clear();
-        renderAll();
-      });
+      inputSearch.addEventListener('input', () => { searchQuery = inputSearch.value.trim(); renderAll(); });
+      selectCategory.addEventListener('change', () => { categoryFilter = selectCategory.value; renderAll(); });
+      document.getElementById('btn-select-all').addEventListener('click', () => { for (const k of Object.keys(rawEntries)) selectedKeys.add(k); renderAll(); });
+      document.getElementById('btn-deselect-ui').addEventListener('click', () => { selectedKeys.clear(); renderAll(); });
 
       document.getElementById('btn-download-json').addEventListener('click', async () => {
         const out = buildExportObject();
-        const entries = Object.entries(out);
-        const count = entries.length;
-        if (count === 0) {
-          showToast('내보낼 데이터가 없습니다. 먼저 인터넷 창을 스캔하거나 백업 파일을 열어주세요.', true);
+        const count = Object.keys(out).length;
+        const hasExtra = Object.keys(sessionEntries).length > 0 || indexedDbDatabases.length > 0;
+        if (count === 0 && !hasExtra) {
+          showToast('내보낼 데이터가 없습니다. 먼저 다시 스캔하거나 백업 파일을 열어 주세요.', true);
           return;
         }
-        const t0 = Date.now();
-        showExtractorBackdrop(
-          `세이브 백업 파일 생성 중... (총 ${count}개 항목)`,
-          '선택한 세이브와 모드 설정 데이터를 백업 파일로 변환하고 있습니다. 잠시만 기다려 주세요.',
-          'loading',
-          '백업 데이터 내보내는 중',
-          20
-        );
-        await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 70)));
+        showExtractorBackdrop('전체 백업 생성 중...', `${count}개 항목과 IndexedDB ${indexedDbDatabases.length}개를 파일로 만들고 있습니다.`, 'loading', '백업 생성');
+        await new Promise(r => requestAnimationFrame(() => setTimeout(r, 40)));
         try {
-          const jsonParts = ['{\n'];
-          let lastYield = Date.now();
-          for (let i = 0; i < entries.length; i++) {
-            const [k, v] = entries[i];
-            jsonParts.push(`  ${JSON.stringify(k)}: ${JSON.stringify(v)}${i < entries.length - 1 ? ',' : ''}\n`);
-            if (Date.now() - lastYield > 30) {
-              const pct = 20 + Math.round(((i + 1) / entries.length) * 60);
-              showExtractorBackdrop(
-                `세이브 백업 데이터 내보내는 중... (${pct}%)`,
-                `총 ${count}개 항목 중 ${i + 1}개 항목을 변환하고 있습니다...`,
-                'loading',
-                '백업 데이터 내보내는 중',
-                pct
-              );
-              await new Promise((r) => setTimeout(r, 16));
-              lastYield = Date.now();
-            }
-          }
-          jsonParts.push('}');
-          const blob = new Blob(jsonParts, { type: 'application/json;charset=utf-8' });
+          const bundleObj = buildBundleExportObject();
+          const blob = new Blob([JSON.stringify(bundleObj, null, 2)], { type: 'application/json;charset=utf-8' });
           const url = URL.createObjectURL(blob);
           const a = document.createElement('a');
           a.href = url;
-          a.download = 'localstorage-backup.json';
+          a.download = 'nll-full-backup.json';
           document.body.appendChild(a);
           a.click();
           a.remove();
           setTimeout(() => { try { URL.revokeObjectURL(url); } catch (_) {} }, 5000);
-
-          const elapsed = Date.now() - t0;
-          if (elapsed < 480) await new Promise((r) => setTimeout(r, 480 - elapsed));
-          showExtractorBackdrop(
-            '세이브 백업 다운로드 완료!',
-            `총 ${count}개 항목이 담긴 백업 파일(localstorage-backup.json)을 내려받았습니다.`,
-            'success',
-            '백업 완료 ✓'
-          );
-          await new Promise((r) => setTimeout(r, 600));
-          showToast(`총 ${count}개 항목이 담긴 백업 파일(localstorage-backup.json)을 내려받았습니다!`, false);
+          showExtractorBackdrop('백업 다운로드 완료', `${a.download} 파일을 내려받았습니다.`, 'success', '완료');
+          await new Promise(r => setTimeout(r, 320));
+          showToast(`백업 파일(${a.download})을 내려받았습니다.`, false);
         } finally {
           hideExtractorBackdrop();
         }
@@ -615,10 +987,7 @@
 
       function copyTextToClipboard(text, successMsg) {
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(
-            () => showToast(successMsg, false),
-            () => fallbackCopy(text, successMsg)
-          );
+          navigator.clipboard.writeText(text).then(() => showToast(successMsg, false), () => fallbackCopy(text, successMsg));
         } else {
           fallbackCopy(text, successMsg);
         }
@@ -631,30 +1000,27 @@
         ta.style.opacity = '0';
         document.body.appendChild(ta);
         ta.select();
-        try {
-          document.execCommand('copy');
-          showToast(successMsg, false);
-        } catch (_) {
-          showToast('복사에 실패했습니다. 직접 선택하여 복사해 주세요.', true);
-        }
+        try { document.execCommand('copy'); showToast(successMsg, false); }
+        catch (_) { showToast('복사에 실패했습니다. 직접 선택해 복사해 주세요.', true); }
         ta.remove();
       }
 
       document.getElementById('btn-copy-json').addEventListener('click', () => {
-        const out = buildExportObject();
-        if (Object.keys(out).length === 0) {
+        const out = buildBundleExportObject();
+        if (Object.keys(rawEntries).length === 0 && Object.keys(sessionEntries).length === 0 && indexedDbDatabases.length === 0) {
           showToast('복사할 데이터가 없습니다.', true);
           return;
         }
-        copyTextToClipboard(JSON.stringify(out, null, 2), '전체 백업 내용이 복사되었습니다!');
+        copyTextToClipboard(JSON.stringify(out, null, 2), '전체 백업 내용을 복사했습니다.');
       });
+
+      if (window.NllStorageBundle?.consoleFullExportCommand) {
+        document.getElementById('oneliner-code').textContent = window.NllStorageBundle.consoleFullExportCommand();
+      }
 
       document.getElementById('btn-copy-oneliner').addEventListener('click', () => {
         const code = document.getElementById('oneliner-code').textContent;
-        copyTextToClipboard(
-          code,
-          '비상용 자동 백업 명령어가 복사되었습니다! 게임이 열려 있는 인터넷 창에서 F12 -> 콘솔(Console)에 붙여넣고 Enter를 누르세요.'
-        );
+        copyTextToClipboard(code, '콘솔 전체 백업 명령어를 복사했습니다. 게임 탭 F12 → 콘솔에 붙여넣고 Enter를 누르세요.');
       });
 
       document.getElementById('btn-copy-restore-command').addEventListener('click', () => {
@@ -664,12 +1030,12 @@
           showToast(message, true);
           return;
         }
-        copyTextToClipboard(window.BrowserStorageRestore.consoleCommand(),
-          '복원 명령어를 복사했습니다. 원본 게임 탭의 F12 → 콘솔에서 실행한 뒤, 복원 창에서 JSON 백업 파일을 선택하세요.');
+        copyTextToClipboard(window.BrowserStorageRestore.consoleCommand(), '복원 명령어를 복사했습니다. 원본 게임 탭의 F12 → 콘솔에서 실행하세요.');
       });
 
       document.getElementById('btn-restore-storage').addEventListener('click', async () => {
-        if (restoring || !loadedBackup || !selectedKeys.size) return;
+        const hasExtra = Object.keys(sessionEntries).length > 0 || indexedDbDatabases.length > 0;
+        if (restoring || !loadedBackup || (!selectedKeys.size && !hasExtra)) return;
         if (!window.BrowserStorageRestore) {
           const message = '복원 도구를 읽지 못했습니다. browser-storage-restore.js 파일이 같은 폴더에 있는지 확인해 주세요.';
           showRestoreResult(message, 'error');
@@ -677,29 +1043,38 @@
           return;
         }
         if (window.__storageBridge || window.NL_APPID) {
-          const message = '실행기의 「인터넷 창으로 백업 도구 열기」로 브라우저에서 이 도구를 열어 주세요.';
+          const message = '실행기의 「브라우저 도구」로 브라우저에서 이 도구를 열어 주세요.';
           showRestoreResult(message, 'error');
           showToast(message, true);
           return;
         }
         const values = buildExportObject();
         const count = Object.keys(values).length;
-        if (!window.confirm(`선택한 ${count}개 항목을 현재 브라우저의 로컬 저장소에 복원할까요? 같은 항목의 기존 값은 덮어씁니다. 게임 탭을 닫았는지 확인해 주세요.`)) {
+        if (!window.confirm(`선택한 ${count}개 항목${hasExtra ? ' 및 sessionStorage/IndexedDB' : ''}을 현재 브라우저의 로컬 저장소에 복원할까요? 같은 항목의 기존 값은 덮어씁니다.`)) {
           showRestoreResult('복원을 취소했습니다. 로컬 저장소는 변경하지 않았습니다.', 'cancelled');
           return;
         }
         restoring = true;
         renderAll();
         let storage;
-        showExtractorBackdrop('로컬 저장소에 복원하는 중…', '선택한 항목을 저장하고 다시 읽어 확인합니다.', 'loading', '세이브 복원 중');
+        showExtractorBackdrop('로컬 저장소에 복원 중...', '선택한 항목을 저장하고 다시 읽어 확인합니다.', 'loading', '복원 중');
         try {
           await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 30)));
-          storage = window.BrowserStorageRestore.nativeStorageAccess();
-          const result = window.BrowserStorageRestore.restoreEntries(storage, values);
+          let result = { count: 0, changed: 0 };
+          if (count > 0) {
+            storage = window.BrowserStorageRestore.nativeStorageAccess();
+            result = window.BrowserStorageRestore.restoreEntries(storage, values);
+          }
+          if (Object.keys(sessionEntries).length > 0 && window.sessionStorage) {
+            for (const [k, v] of Object.entries(sessionEntries)) window.sessionStorage.setItem(k, v);
+          }
+          if (indexedDbDatabases.length > 0 && window.NllStorageBundle?.restoreIndexedDB && window.indexedDB) {
+            await window.NllStorageBundle.restoreIndexedDB(window.indexedDB, indexedDbDatabases);
+          }
           showRestoreResult(`${result.count}개 항목 복원·검증 완료\n변경: ${result.changed}개 · 기존 값과 동일: ${result.count - result.changed}개\n원래 게임을 다시 여세요.`);
-          showExtractorBackdrop('로컬 저장소 복원 완료', `${result.count}개 항목을 저장하고 다시 읽어 확인했습니다. 원래 게임을 다시 여세요.`, 'success', '복원 완료 ✓');
+          showExtractorBackdrop('복원 완료', `${result.count}개 항목을 저장하고 다시 읽어 확인했습니다.`, 'success', '완료');
           showToast(`${result.count}개 항목을 현재 브라우저의 로컬 저장소에 복원했습니다. 원래 게임을 다시 여세요.`, false);
-          await new Promise(resolve => setTimeout(resolve, 450));
+          await new Promise(r => setTimeout(r, 320));
         } catch (error) {
           const message = error.message || String(error);
           showRestoreResult('복원 실패\n' + message, 'error');
@@ -712,7 +1087,7 @@
         }
       });
 
-      // 첫 실행 시 자동 찾기
+      applyDebugVisibility();
       scanBrowserStorage();
     })();
   </script>
