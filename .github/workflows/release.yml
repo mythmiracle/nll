@@ -10,12 +10,77 @@ on:
         description: '릴리스 버전 태그 (예: v0.10.1, 비워두면 파일의 현재 버전 사용)'
         required: false
         default: ''
+      dry_run:
+        description: '빌드·서명 검증만 수행하고 GitHub Release 게시는 건너뛰기'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and validate metadata alignment
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg=$(node -p "require('./package.json').version")
+          tauri=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          cargoVer=$(grep -E '^version\s*=\s*"' src-tauri/Cargo.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$cargoVer" ]; then
+            echo "src-tauri/Cargo.toml version not found" >&2
+            exit 1
+          fi
+          if [ "$pkg" != "$tauri" ] || [ "$pkg" != "$cargoVer" ]; then
+            echo "버전 불일치: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargoVer" >&2
+            exit 1
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            inputTag="${{ github.event.inputs.tag }}"
+            inputTag="${inputTag#"${inputTag%%[![:space:]]*}"}"
+            inputTag="${inputTag%"${inputTag##*[![:space:]]}"}"
+            if [ -n "$inputTag" ]; then
+              tagName="$inputTag"
+            else
+              tagName="v$pkg"
+            fi
+          else
+            tagName="${{ github.ref_name }}"
+          fi
+
+          if [[ ! "$tagName" =~ ^v(.+)$ ]]; then
+            echo "태그 형식이 올바르지 않습니다 (vX.Y.Z 필요): $tagName" >&2
+            exit 1
+          fi
+          tagVer="${BASH_REMATCH[1]}"
+          if [ "$tagVer" != "$pkg" ]; then
+            echo "태그 버전($tagVer)과 프로젝트 버전($pkg)이 일치하지 않습니다. node scripts/bump-version.cjs $tagVer 실행 후 태그를 다시 생성하세요." >&2
+            exit 1
+          fi
+
+          node -e "
+            const p = require('./src-tauri/release-public-keys.json');
+            if (!p.configured || !String(p.mlDsa87PublicKeyBase64 || '').trim() || !String(p.rsa4096PublicKeyPem || '').trim()) {
+              throw new Error('src-tauri/release-public-keys.json 이 설정되지 않았습니다.');
+            }
+          "
+
+          echo "version=$pkg" >> "$GITHUB_OUTPUT"
+          echo "tag=$tagName" >> "$GITHUB_OUTPUT"
+
   release-windows:
+    needs: prepare
     runs-on: windows-latest
     defaults:
       run:
@@ -23,42 +88,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Resolve version and validate metadata alignment
-        id: meta
-        run: |
-          $pkg = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
-          $tauri = (Get-Content -Raw -LiteralPath 'src-tauri/tauri.conf.json' | ConvertFrom-Json).version
-          $cargoMatch = [regex]::Match((Get-Content -Raw -LiteralPath 'src-tauri/Cargo.toml'), '(?m)^version\s*=\s*"([^"]+)"')
-          if (!$cargoMatch.Success) { throw 'src-tauri/Cargo.toml version not found' }
-          $cargoVer = $cargoMatch.Groups[1].Value
-
-          if ($pkg -ne $tauri -or $pkg -ne $cargoVer) {
-            throw "버전 불일치: package.json=$pkg, tauri.conf.json=$tauri, Cargo.toml=$cargoVer"
-          }
-
-          $tagName = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
-            $inputTag = '${{ github.event.inputs.tag }}'.Trim()
-            if ($inputTag) { $inputTag } else { "v$pkg" }
-          } else {
-            '${{ github.ref_name }}'
-          }
-
-          if ($tagName -notmatch '^v(.+)$') {
-            throw "태그 형식이 올바르지 않습니다 (vX.Y.Z 필요): $tagName"
-          }
-          $tagVer = $Matches[1]
-          if ($tagVer -ne $pkg) {
-            throw "태그 버전($tagVer)과 프로젝트 버전($pkg)이 일치하지 않습니다. node scripts/bump-version.cjs $tagVer 실행 후 태그를 다시 생성하세요."
-          }
-
-          $pub = Get-Content -Raw -LiteralPath 'src-tauri/release-public-keys.json' | ConvertFrom-Json
-          if (!$pub.configured -or [string]::IsNullOrWhiteSpace($pub.mlDsa87PublicKeyBase64) -or [string]::IsNullOrWhiteSpace($pub.rsa4096PublicKeyPem)) {
-            throw 'src-tauri/release-public-keys.json 이 설정되지 않았습니다.'
-          }
-
-          "version=$pkg" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "tag=$tagName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Validate signing secrets
         env:
@@ -130,10 +159,10 @@ jobs:
           NLL_SIGN_MLDSA87_SK: ${{ secrets.NLL_SIGN_MLDSA87_SK }}
           NLL_SIGN_RSA4096_PEM: ${{ secrets.NLL_SIGN_RSA4096_PEM }}
         run: |
-          $ver = '${{ steps.meta.outputs.version }}'
-          $tag = '${{ steps.meta.outputs.tag }}'
+          $ver = '${{ needs.prepare.outputs.version }}'
+          $tag = '${{ needs.prepare.outputs.tag }}'
           $repo = '${{ github.repository }}'
-          $outDir = Join-Path $PWD 'release-artifacts'
+          $outDir = Join-Path $PWD 'release-artifacts-win'
           $stageDir = Join-Path $PWD '.tmp/release-stage'
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
@@ -174,22 +203,232 @@ jobs:
             --file $exeOut
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $sums = @(
-            "$((Get-FileHash -Algorithm SHA256 -LiteralPath $exeOut).Hash.ToLowerInvariant())  $exeName",
-            "$((Get-FileHash -Algorithm SHA256 -LiteralPath $zipOut).Hash.ToLowerInvariant())  $zipName",
-            "$((Get-FileHash -Algorithm SHA256 -LiteralPath $manifestOut).Hash.ToLowerInvariant())  latest.json"
-          )
-          $sums | Set-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Encoding utf8
           Remove-Item -LiteralPath $notesFile -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-artifacts
+          path: release-artifacts-win/*
+          if-no-files-found: error
+
+  release-android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Android & signing secrets
+        shell: bash
+        env:
+          NLL_SIGN_MLDSA87_SK: ${{ secrets.NLL_SIGN_MLDSA87_SK }}
+          NLL_SIGN_RSA4096_PEM: ${{ secrets.NLL_SIGN_RSA4096_PEM }}
+          NLL_PRIVATE_DEPLOY_KEY: ${{ secrets.NLL_PRIVATE_DEPLOY_KEY }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in NLL_SIGN_MLDSA87_SK NLL_SIGN_RSA4096_PEM NLL_PRIVATE_DEPLOY_KEY ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "필수 GitHub Secret($var)이 설정되지 않았습니다." >&2
+              exit 1
+            fi
+          done
+
+      - name: Checkout private release tools
+        uses: actions/checkout@v4
+        with:
+          repository: mythmiracle/nll-private
+          ssh-key: ${{ secrets.NLL_PRIVATE_DEPLOY_KEY }}
+          path: .tmp/nll-private
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust stable + Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and build-tools 36
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+          NDK_DIR="$ANDROID_HOME/ndk/27.2.12479018"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+
+      - name: Cache Cargo, Android target, and Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+            .tmp/nll-private/crates/release-signer/target/
+            ~/.gradle/caches/
+            ~/.gradle/wrapper/
+          key: ${{ runner.os }}-nll-android-${{ hashFiles('src-tauri/Cargo.lock', '.tmp/nll-private/crates/release-signer/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nll-android-
+
+      - name: Install npm dependencies and prepare frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run prepare:tauri
+
+      - name: Initialize Tauri Android project and icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes @tauri-apps/cli@2 android init --ci
+          npx --yes @tauri-apps/cli@2 icon tauri-web/assets/nll-icon.png
+
+      - name: Build Android arm64 release APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --yes @tauri-apps/cli@2 android build --apk --target aarch64
+
+      - name: Sign APK and generate latest-android.json (ML-DSA-87 + RSA-4096-PSS)
+        shell: bash
+        env:
+          NLL_SIGN_MLDSA87_SK: ${{ secrets.NLL_SIGN_MLDSA87_SK }}
+          NLL_SIGN_RSA4096_PEM: ${{ secrets.NLL_SIGN_RSA4096_PEM }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ver="${{ needs.prepare.outputs.version }}"
+          tag="${{ needs.prepare.outputs.tag }}"
+          repo="${{ github.repository }}"
+
+          outDir="$PWD/release-artifacts-android"
+          mkdir -p "$outDir"
+
+          rawApk=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*release*.apk' | head -n 1)
+          if [ -z "$rawApk" ] || [ ! -f "$rawApk" ]; then
+            echo "빌드된 Android APK를 찾을 수 없습니다." >&2
+            find src-tauri/gen/android/app/build/outputs -type f || true
+            exit 1
+          fi
+          echo "Built raw APK: $rawApk"
+
+          ksFile="$RUNNER_TEMP/nll-android-release.jks"
+          alignedApk="$RUNNER_TEMP/nll-aligned.apk"
+          apkName="nll-launcher-android-arm64.apk"
+          signedApk="$outDir/$apkName"
+          cleanup() {
+            rm -f "$ksFile" "$alignedApk"
+          }
+          trap cleanup EXIT
+
+          echo "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$ksFile"
+          zipalign -p -f 4 "$rawApk" "$alignedApk"
+          apksigner sign \
+            --ks "$ksFile" \
+            --ks-type PKCS12 \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$signedApk" \
+            "$alignedApk"
+          apksigner verify --verbose --print-certs "$signedApk"
+
+          downloadUrl="https://github.com/$repo/releases/download/$tag/$apkName"
+          releaseUrl="https://github.com/$repo/releases/tag/$tag"
+          notesFile="$RUNNER_TEMP/android-notes.txt"
+          printf 'NLL 실행기 %s 자동 빌드 릴리스 (Android arm64-v8a)\n' "$tag" > "$notesFile"
+
+          manifestOut="$outDir/latest-android.json"
+          cargo run --release --locked --manifest-path '.tmp/nll-private/crates/release-signer/Cargo.toml' -- sign \
+            --version "$ver" \
+            --file "$signedApk" \
+            --asset-name "$apkName" \
+            --download-url "$downloadUrl" \
+            --release-url "$releaseUrl" \
+            --notes-file "$notesFile" \
+            --out "$manifestOut"
+
+          cargo run --release --locked --manifest-path '.tmp/nll-private/crates/release-signer/Cargo.toml' -- verify \
+            --manifest "$manifestOut" \
+            --pubkeys 'src-tauri/release-public-keys.json' \
+            --file "$signedApk"
+
+          rm -f "$notesFile"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release-artifacts
+          path: release-artifacts-android/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [prepare, release-windows, release-android]
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-artifacts
+          path: release-artifacts
+
+      - name: Download Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-release-artifacts
+          path: release-artifacts
+
+      - name: Generate combined SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.prepare.outputs.version }}"
+          cd release-artifacts
+          sha256sum \
+            nll-launcher-win-x64.exe \
+            "nll-launcher-v${ver}-win-x64.zip" \
+            latest.json \
+            nll-launcher-android-arm64.apk \
+            latest-android.json > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: NLL 실행기 ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: NLL 실행기 ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           files: |
             release-artifacts/nll-launcher-win-x64.exe
-            release-artifacts/nll-launcher-v${{ steps.meta.outputs.version }}-win-x64.zip
+            release-artifacts/nll-launcher-v${{ needs.prepare.outputs.version }}-win-x64.zip
             release-artifacts/latest.json
+            release-artifacts/nll-launcher-android-arm64.apk
+            release-artifacts/latest-android.json
             release-artifacts/SHA256SUMS.txt

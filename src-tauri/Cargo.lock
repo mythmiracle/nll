@@ -2409,9 +2409,11 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "tauri-plugin-nll-android",
  "tauri-plugin-opener",
  "tempfile",
  "tokio",
+ "url",
  "uuid",
  "webview2-com",
  "windows",
@@ -4125,6 +4127,16 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.2.0+spec-1.1.0",
  "url",
+]
+
+[[package]]
+name = "tauri-plugin-nll-android"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

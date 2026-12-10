@@ -347,7 +347,7 @@
                     <span class="text-[13px] font-medium">게임 버전 변경</span>
                     <span class="text-xs px-1.5 py-0.5 rounded" style="background: var(--accent-soft); color: var(--accent);">세이브 유지</span>
                   </div>
-                  <div class="text-xs" style="color: var(--text-secondary);">새 버전의 HTML 파일로 연결만 바꿉니다. 기존 세이브와 설정은 그대로 이어집니다.</div>
+                  <div id="replace-html-desc" class="text-xs" style="color: var(--text-secondary);">새 버전의 HTML 파일로 연결만 바꿉니다. 기존 세이브와 설정은 그대로 이어집니다.</div>
                   <div id="settings-file-label" class="font-mono text-xs truncate pt-1" style="color: var(--text-muted);"></div>
                 </div>
                 <button id="btn-replace-html" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium shrink-0">HTML 변경...</button>
@@ -372,7 +372,7 @@
                 </div>
               </div>
 
-              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+              <div id="row-create-shortcut" class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
                 <div class="space-y-0.5">
                   <div class="text-[13px] font-medium">바탕화면 바로가기</div>
                   <div class="text-xs" style="color: var(--text-secondary);">이 게임 프로필을 바로 실행하는 Windows 바탕화면 바로가기(.lnk)를 만듭니다.</div>
@@ -380,7 +380,7 @@
                 <button id="btn-create-shortcut" type="button" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium shrink-0">바로가기 만들기</button>
               </div>
 
-              <div class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
+              <div id="row-open-game-folder" class="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3" style="border-color: var(--border-subtle);">
                 <div class="space-y-0.5">
                   <div class="text-[13px] font-medium">게임 파일 폴더 열기</div>
                   <div class="text-xs" style="color: var(--text-secondary);">이 게임의 HTML 파일과 모드·사운드·이미지 리소스가 들어 있는 폴더를 엽니다.</div>
@@ -423,6 +423,28 @@
           <button id="btn-dup-create" type="button" class="btn-linear-primary h-8 px-3 rounded-lg text-xs font-medium">새 프로필로 추가</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- 모달: ZIP 내 실행할 게임 HTML 선택 (안드로이드 등) -->
+  <div id="modal-pick-zip-html" class="hidden fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4">
+    <div class="modal-card max-w-md w-full overflow-hidden">
+      <div class="px-4 py-3 hairline-b flex items-center justify-between">
+        <span id="zip-modal-title" class="text-[13px] font-semibold">실행할 게임 HTML 선택</span>
+        <button type="button" data-close-modal="modal-pick-zip-html" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
+      </div>
+      <form id="form-pick-zip-html" class="p-4 space-y-3">
+        <p class="text-xs leading-relaxed" style="color: var(--text-secondary);">ZIP 압축 안에 여러 HTML 파일이 포함되어 있습니다. 실행할 메인 게임 HTML을 선택해 주세요.</p>
+        <div id="zip-name-field" class="space-y-1">
+          <label for="input-zip-game-name" class="text-[11px] font-medium" style="color: var(--text-secondary);">게임 이름</label>
+          <input id="input-zip-game-name" type="text" maxlength="120" class="w-full h-9 px-3 rounded-lg text-xs focus:outline-none" style="background: var(--bg-app); border: 1px solid var(--border-strong); color: var(--text-primary);" placeholder="표시할 게임 이름" />
+        </div>
+        <div id="zip-html-candidates" class="space-y-1.5 max-h-56 overflow-y-auto subtle-scroll"></div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" data-close-modal="modal-pick-zip-html" class="btn-linear-secondary h-8 px-3 rounded-lg text-xs font-medium">취소</button>
+          <button id="btn-zip-confirm" type="submit" class="btn-linear-primary h-8 px-3 rounded-lg text-xs font-medium">추가하기</button>
+        </div>
+      </form>
     </div>
   </div>
 
@@ -690,7 +712,7 @@
       </div>
 
       <!-- 고급 기능 마스터 스위치 -->
-      <div class="rounded-xl hairline p-4 flex items-center justify-between gap-3" style="background: var(--bg-app);">
+      <div id="settings-advanced-card" class="rounded-xl hairline p-4 flex items-center justify-between gap-3" style="background: var(--bg-app);">
         <div class="space-y-0.5">
           <div class="text-xs font-semibold">고급 기능 (Advanced)</div>
           <div class="text-xs" style="color: var(--text-secondary);">AI/MCP 외부 제어 · 자동플레이 · MCP 바로가기 같은 고급 설정을 켭니다.</div>

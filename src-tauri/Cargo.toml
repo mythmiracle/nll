@@ -19,8 +19,8 @@ custom-protocol = ["tauri/custom-protocol"]
 [dependencies]
 launcher-storage = { path = "../crates/launcher-storage", default-features = false, features = ["sqlite-backend"] }
 tauri = { version = "=2.12.4", features = [] }
-tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
+tauri-plugin-nll-android = { path = "../crates/tauri-plugin-nll-android" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -29,10 +29,14 @@ percent-encoding = "2"
 mime_guess = "2"
 tempfile = "3"
 base64 = "0.23"
+url = "2"
 fips204 = { version = "0.5.0", default-features = false, features = ["ml-dsa-87"] }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding"] }
 sha2 = "0.11"
 semver = "1"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-dialog = "2"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "system-proxy"] }
 futures-util = "0.3"
 

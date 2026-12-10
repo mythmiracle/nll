@@ -946,6 +946,7 @@ fn migrate_legacy_app_data_dir_moves_saves_and_rewrites_custom_icon_path() {
             id: "g_1".into(),
             name: "Game 1".into(),
             html_path: base.path().join("game.html"),
+            managed_content_dir: None,
             added_at: 100,
             last_played_at: None,
             audio_volume: None,
@@ -1227,4 +1228,43 @@ async fn updater_hybrid_signatures_download_verify_and_atomic_replace() {
     assert!(!dir.path().join("nll-launcher.exe.update.tmp").exists());
 
     server_task.abort();
+}
+
+#[test]
+fn updater_verify_downloaded_file_checks_android_apk_magic_and_sha256() {
+    let apk_payload = b"PK\x03\x04-synthetic-android-apk-content";
+    let (pubkeys, manifest) = sign_test_manifest(
+        apk_payload,
+        "0.11.0",
+        "https://github.com/mythmiracle/nll/releases/download/v0.11.0/nll-launcher-android-arm64.apk",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let apk_path = dir.path().join("nll-update.apk");
+    std::fs::write(&apk_path, apk_payload).unwrap();
+
+    updater::verify_downloaded_file(&apk_path, &manifest, &pubkeys, false, false, true).unwrap();
+
+    let wrong_magic_path = dir.path().join("wrong-magic.apk");
+    let (_, bad_magic_manifest) = sign_test_manifest(
+        b"NOTPK-payload-same-test-size-000000",
+        "0.11.0",
+        "https://github.com/mythmiracle/nll/releases/download/v0.11.0/nll-launcher-android-arm64.apk",
+    );
+    std::fs::write(&wrong_magic_path, b"NOTPK-payload-same-test-size-000000").unwrap();
+    assert!(
+        updater::verify_downloaded_file(
+            &wrong_magic_path,
+            &bad_magic_manifest,
+            &pubkeys,
+            false,
+            false,
+            true
+        )
+        .is_err()
+    );
+
+    let mut tampered_bytes = apk_payload.to_vec();
+    tampered_bytes[10] ^= 0xFF;
+    std::fs::write(&apk_path, &tampered_bytes).unwrap();
+    assert!(updater::verify_downloaded_file(&apk_path, &manifest, &pubkeys, false, false, true).is_err());
 }

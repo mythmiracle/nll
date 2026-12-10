@@ -13,7 +13,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{Emitter, Manager};
+#[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
+#[cfg(target_os = "android")]
+use tauri_plugin_nll_android::NllAndroidExt;
 use tauri_plugin_opener::OpenerExt;
 
 mod mcp;
@@ -36,6 +39,8 @@ struct GameEntry {
     id: String,
     name: String,
     html_path: PathBuf,
+    #[serde(default)]
+    managed_content_dir: Option<PathBuf>,
     #[serde(default)]
     added_at: u64,
     #[serde(default)]
@@ -690,6 +695,7 @@ async fn add_game_entry(host: &Host, path: PathBuf, name: Option<String>) -> Res
             id: candidate.clone(),
             name: chosen_name.clone(),
             html_path: path.clone(),
+            managed_content_dir: None,
             added_at: now_secs(),
             last_played_at: None,
             audio_volume: None,
@@ -873,6 +879,9 @@ async fn app_info(host: tauri::State<'_, Arc<Host>>) -> Result<Value> {
         "activeDbPath": active_db_path,
         "directory": host.directory,
         "appVersion": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
+        "isMobile": cfg!(any(target_os = "android", target_os = "ios")),
+        "isAndroid": cfg!(target_os = "android"),
         "updaterConfigured": updater::is_public_keys_configured(),
         "testing": host.testing,
         "cliMcp": host.cli_mcp,
@@ -902,20 +911,124 @@ fn inspect_game_candidate(host: &Host, path: PathBuf) -> Result<Value> {
     }))
 }
 
+fn validate_staged_content(host: &Host, staging_dir: &Path, entry_rel: &str) -> Result<(PathBuf, PathBuf)> {
+    let staging_root = host.directory.join("staging");
+    std::fs::create_dir_all(&staging_root).map_err(error)?;
+    let canon_root = strip_windows_prefix(staging_root.canonicalize().map_err(error)?);
+    let canon_stage = strip_windows_prefix(staging_dir.canonicalize().map_err(error)?);
+    if !canon_stage.starts_with(&canon_root) || canon_stage == canon_root || !canon_stage.is_dir() {
+        return Err("임시 게임 폴더 경로가 올바르지 않습니다.".into());
+    }
+    let rel_clean = Path::new(entry_rel.trim().trim_start_matches(['/', '\\']));
+    if rel_clean.as_os_str().is_empty()
+        || rel_clean.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return Err("올바르지 않은 게임 HTML 상대 경로입니다.".into());
+    }
+    let entry_path = canonical_html_path(canon_stage.join(rel_clean))?;
+    if !entry_path.starts_with(&canon_stage) {
+        return Err("게임 HTML이 임시 폴더 바깥을 가리킵니다.".into());
+    }
+    Ok((canon_stage, rel_clean.to_path_buf()))
+}
+
+fn move_dir_replacing(src: &Path, dst: &Path) -> Result<()> {
+    if dst.exists() {
+        std::fs::remove_dir_all(dst).map_err(error)?;
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(error)?;
+    }
+    if std::fs::rename(src, dst).is_err() {
+        copy_dir_recursive(src, dst)?;
+        let _ = std::fs::remove_dir_all(src);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn app_pick_add_game(
     app: tauri::AppHandle,
     host: tauri::State<'_, Arc<Host>>,
 ) -> Result<Value> {
-    let picked = app
-        .dialog()
-        .file()
-        .add_filter("HTML 게임", &["html", "htm"])
-        .blocking_pick_file();
-    let Some(picked) = picked else {
-        return Ok(json!({ "cancelled": true }));
-    };
-    inspect_game_candidate(&host, picked.into_path().map_err(error)?)
+    #[cfg(desktop)]
+    {
+        let picked = app
+            .dialog()
+            .file()
+            .add_filter("HTML 게임", &["html", "htm"])
+            .blocking_pick_file();
+        let Some(picked) = picked else {
+            return Ok(json!({ "cancelled": true }));
+        };
+        inspect_game_candidate(&host, picked.into_path().map_err(error)?)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let staging_root = host.directory.join("staging").to_string_lossy().into_owned();
+        let handle = app.clone();
+        let imported = tokio::task::spawn_blocking(move || {
+            handle.nll_android().pick_and_import_game(&staging_root)
+        })
+        .await
+        .map_err(error)??;
+        if imported.cancelled {
+            return Ok(json!({ "cancelled": true }));
+        }
+        Ok(json!({
+            "cancelled": false,
+            "managed": true,
+            "kind": imported.kind,
+            "stagingDir": imported.staging_dir,
+            "htmlCandidates": imported.html_candidates,
+            "suggestedName": imported.suggested_name,
+            "duplicateOf": Value::Null,
+        }))
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
+    {
+        let _ = (app, host);
+        Err("이 플랫폼에서는 파일 선택기를 지원하지 않습니다.".into())
+    }
+}
+
+#[tauri::command]
+async fn app_pick_backup_text(app: tauri::AppHandle) -> Result<Value> {
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            handle.nll_android().pick_text_file(128 * 1024 * 1024)
+        })
+        .await
+        .map_err(error)??;
+        if picked.cancelled {
+            return Ok(json!({ "cancelled": true }));
+        }
+        return Ok(json!({
+            "cancelled": false,
+            "name": picked.name,
+            "text": picked.text,
+        }));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("모바일 백업 선택기 전용 커맨드입니다.".into())
+    }
+}
+
+#[tauri::command]
+fn app_set_android_back_intercept(enabled: bool, app: tauri::AppHandle) -> Result<()> {
+    #[cfg(target_os = "android")]
+    {
+        app.nll_android().set_back_intercept(enabled)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (enabled, app);
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -964,10 +1077,55 @@ fn classify_drop_paths(paths: &[PathBuf]) -> &'static str {
 
 #[tauri::command]
 async fn app_add_game(
-    path: PathBuf,
+    path: Option<PathBuf>,
     name: Option<String>,
+    staging_dir: Option<PathBuf>,
+    entry_rel: Option<String>,
     host: tauri::State<'_, Arc<Host>>,
 ) -> Result<Value> {
+    if let (Some(staged), Some(rel)) = (staging_dir, entry_rel) {
+        let (canon_stage, rel_path) = validate_staged_content(&host, &staged, &rel)?;
+        let staged_html = canon_stage.join(&rel_path);
+        let chosen_name = name
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| suggest_game_name(&staged_html));
+        let candidate = {
+            let config = sync_config_from_disk(&host)?;
+            let mut id = new_game_id();
+            while config.games.iter().any(|g| g.id == id) {
+                id = new_game_id();
+            }
+            id
+        };
+        let content_dir = game_store_dir(&host, &candidate)?.join("content");
+        move_dir_replacing(&canon_stage, &content_dir)?;
+        let final_html = canonical_html_path(content_dir.join(&rel_path))?;
+        let entry = update_config(&host, |config| {
+            let entry = GameEntry {
+                id: candidate.clone(),
+                name: chosen_name.clone(),
+                html_path: final_html.clone(),
+                managed_content_dir: Some(content_dir.clone()),
+                added_at: now_secs(),
+                last_played_at: None,
+                audio_volume: None,
+                audio_muted: None,
+                zoom: None,
+                pinned: false,
+                note: None,
+                total_play_secs: 0,
+                custom_icon_path: None,
+            };
+            config.games.insert(0, entry.clone());
+            config.selected_game_id = Some(candidate.clone());
+            Ok(entry)
+        })?;
+        activate_game_store(&host, &entry.id).await?;
+        return build_game_summary(&host, &entry).await;
+    }
+
+    let path = path.ok_or("게임 HTML 경로가 필요합니다.")?;
     let entry = add_game_entry(&host, path, name).await?;
     build_game_summary(&host, &entry).await
 }
@@ -1014,16 +1172,84 @@ async fn app_pick_replace_html(
     host: tauri::State<'_, Arc<Host>>,
 ) -> Result<Value> {
     ensure_not_locked_elsewhere(&host, &id)?;
-    let picked = app
-        .dialog()
-        .file()
-        .add_filter("HTML 게임", &["html", "htm"])
-        .blocking_pick_file();
-    let Some(picked) = picked else {
-        return Ok(json!({ "cancelled": true }));
-    };
-    let path = canonical_html_path(picked.into_path().map_err(error)?)?;
-    replace_game_html(&host, &id, path)
+    #[cfg(desktop)]
+    {
+        let picked = app
+            .dialog()
+            .file()
+            .add_filter("HTML 게임", &["html", "htm"])
+            .blocking_pick_file();
+        let Some(picked) = picked else {
+            return Ok(json!({ "cancelled": true }));
+        };
+        let path = canonical_html_path(picked.into_path().map_err(error)?)?;
+        replace_game_html(&host, &id, path)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let staging_root = host.directory.join("staging").to_string_lossy().into_owned();
+        let handle = app.clone();
+        let imported = tokio::task::spawn_blocking(move || {
+            handle.nll_android().pick_and_import_game(&staging_root)
+        })
+        .await
+        .map_err(error)??;
+        if imported.cancelled {
+            return Ok(json!({ "cancelled": true }));
+        }
+        if imported.html_candidates.len() == 1 {
+            return apply_managed_replace_inner(
+                &host,
+                &id,
+                PathBuf::from(&imported.staging_dir),
+                imported.html_candidates[0].clone(),
+            );
+        }
+        Ok(json!({
+            "cancelled": false,
+            "needsHtmlChoice": true,
+            "stagingDir": imported.staging_dir,
+            "htmlCandidates": imported.html_candidates,
+        }))
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
+    {
+        let _ = (id, app, host);
+        Err("이 플랫폼에서는 파일 선택기를 지원하지 않습니다.".into())
+    }
+}
+
+fn apply_managed_replace_inner(
+    host: &Host,
+    id: &str,
+    staging_dir: PathBuf,
+    entry_rel: String,
+) -> Result<Value> {
+    ensure_not_locked_elsewhere(host, id)?;
+    let (canon_stage, rel_path) = validate_staged_content(host, &staging_dir, &entry_rel)?;
+    let content_dir = game_store_dir(host, id)?.join("content");
+    move_dir_replacing(&canon_stage, &content_dir)?;
+    let final_html = canonical_html_path(content_dir.join(&rel_path))?;
+    update_config(host, |config| {
+        let entry = config
+            .games
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or("게임을 찾지 못했습니다.")?;
+        entry.html_path = final_html.clone();
+        entry.managed_content_dir = Some(content_dir.clone());
+        Ok(json!({ "cancelled": false, "id": id, "htmlPath": final_html }))
+    })
+}
+
+#[tauri::command]
+fn app_apply_managed_replace(
+    id: String,
+    staging_dir: PathBuf,
+    entry_rel: String,
+    host: tauri::State<Arc<Host>>,
+) -> Result<Value> {
+    apply_managed_replace_inner(&host, &id, staging_dir, entry_rel)
 }
 
 fn replace_game_html(host: &Host, id: &str, path: PathBuf) -> Result<Value> {
@@ -1081,10 +1307,24 @@ async fn duplicate_profile_entry(host: &Host, id: &str, copy_flag: bool) -> Resu
                 custom_dest = Some(dst_icon);
             }
         }
+        let mut managed_dest: Option<PathBuf> = None;
+        let mut target_html = source.html_path.clone();
+        if let Some(src_content) = &source.managed_content_dir
+            && src_content.is_dir()
+        {
+            let dst_content = game_store_dir(host, &candidate)?.join("content");
+            if copy_dir_recursive(src_content, &dst_content).is_ok() {
+                if let Ok(rel) = source.html_path.strip_prefix(src_content) {
+                    target_html = dst_content.join(rel);
+                }
+                managed_dest = Some(dst_content);
+            }
+        }
         let entry = GameEntry {
             id: candidate.clone(),
             name: format!("{} ({suffix})", source.name),
-            html_path: source.html_path.clone(),
+            html_path: target_html,
+            managed_content_dir: managed_dest,
             added_at: now_secs(),
             last_played_at: None,
             audio_volume: source.audio_volume,
@@ -1649,14 +1889,22 @@ async fn app_import_legacy(
     let active_id = current_game_id(&host)?;
     ensure_not_locked_elsewhere(&host, &active_id)?;
     let store = current_store(&host)?;
-    let file = app
-        .dialog()
-        .file()
-        .add_filter("기존 실행기 SQLite", &["sqlite", "db"])
-        .blocking_pick_file();
-    match file {
-        Some(path) => store.import_legacy(&path.into_path().map_err(error)?).await,
-        None => Ok(json!({ "cancelled": true })),
+    #[cfg(desktop)]
+    {
+        let file = app
+            .dialog()
+            .file()
+            .add_filter("기존 실행기 SQLite", &["sqlite", "db"])
+            .blocking_pick_file();
+        match file {
+            Some(path) => store.import_legacy(&path.into_path().map_err(error)?).await,
+            None => Ok(json!({ "cancelled": true })),
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, store);
+        Err("이전 실행기 SQLite 가져오기는 데스크톱에서만 지원됩니다.".into())
     }
 }
 
@@ -1763,20 +2011,49 @@ async fn app_export(
             }
         })
         .unwrap_or_else(|_| "nll-save".to_owned());
+    let file_name = format!("{safe_name}-backup.json");
 
-    let file = app
-        .dialog()
-        .file()
-        .set_file_name(format!("{safe_name}-backup.json"))
-        .add_filter("JSON 백업", &["json"])
-        .blocking_save_file();
-    let Some(file) = file else {
-        return Ok(json!({ "cancelled": true }));
-    };
-    let path = file.into_path().map_err(error)?;
-    let output = build_export_bundle_json(&store, indexed_db_json.as_deref()).await?;
-    atomic_file(&path, &output)?;
-    Ok(json!({ "saved": true, "path": path }))
+    #[cfg(desktop)]
+    {
+        let file = app
+            .dialog()
+            .file()
+            .set_file_name(file_name)
+            .add_filter("JSON 백업", &["json"])
+            .blocking_save_file();
+        let Some(file) = file else {
+            return Ok(json!({ "cancelled": true }));
+        };
+        let path = file.into_path().map_err(error)?;
+        let output = build_export_bundle_json(&store, indexed_db_json.as_deref()).await?;
+        atomic_file(&path, &output)?;
+        Ok(json!({ "saved": true, "path": path }))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let output = build_export_bundle_json(&store, indexed_db_json.as_deref()).await?;
+        let tmp_dir = host.directory.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).map_err(error)?;
+        let tmp_path = tmp_dir.join(format!("export-{}.json", uuid::Uuid::new_v4().simple()));
+        atomic_file(&tmp_path, &output)?;
+        let src_str = tmp_path.to_string_lossy().into_owned();
+        let handle = app.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            handle.nll_android().save_text_file(&file_name, "application/json", &src_str)
+        })
+        .await
+        .map_err(error)??;
+        let _ = std::fs::remove_file(&tmp_path);
+        if res.cancelled {
+            return Ok(json!({ "cancelled": true, "saved": false }));
+        }
+        Ok(json!({ "saved": true, "path": res.name }))
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
+    {
+        let _ = (indexed_db_json, app, store, file_name);
+        Err("이 플랫폼에서는 백업 내보내기를 지원하지 않습니다.".into())
+    }
 }
 
 fn snapshots_dir(host: &Host, game_id: &str) -> Result<PathBuf> {
@@ -2046,29 +2323,60 @@ async fn app_pick_custom_icon(
         return Ok(json!({ "cancelled": false, "cleared": true }));
     }
 
-    let picked = app
-        .dialog()
-        .file()
-        .add_filter("이미지 아이콘", &["png", "ico", "svg", "webp"])
-        .blocking_pick_file();
-    let Some(picked) = picked else {
-        return Ok(json!({ "cancelled": true }));
+    let (ext, bytes) = {
+        #[cfg(desktop)]
+        {
+            let picked = app
+                .dialog()
+                .file()
+                .add_filter("이미지 아이콘", &["png", "ico", "svg", "webp"])
+                .blocking_pick_file();
+            let Some(picked) = picked else {
+                return Ok(json!({ "cancelled": true }));
+            };
+            let src = strip_windows_prefix(picked.into_path().map_err(error)?);
+            let ext = src
+                .extension()
+                .and_then(|v| v.to_str())
+                .unwrap_or("png")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "png" | "ico" | "svg" | "webp") || !src.is_file() {
+                return Err("PNG, ICO, SVG 또는 WebP 이미지 파일을 선택해 주세요.".into());
+            }
+            if std::fs::metadata(&src).map_err(error)?.len() > 4 * 1024 * 1024 {
+                return Err("아이콘 파일 크기는 4 MiB 이하여야 합니다.".into());
+            }
+            (ext, std::fs::read(&src).map_err(error)?)
+        }
+        #[cfg(target_os = "android")]
+        {
+            use base64::Engine;
+            let handle = app.clone();
+            let picked = tokio::task::spawn_blocking(move || {
+                handle.nll_android().pick_binary_file(4 * 1024 * 1024)
+            })
+            .await
+            .map_err(error)??;
+            if picked.cancelled {
+                return Ok(json!({ "cancelled": true }));
+            }
+            let ext = picked.ext.to_ascii_lowercase();
+            if !matches!(ext.as_str(), "png" | "ico" | "svg" | "webp") {
+                return Err("PNG, ICO, SVG 또는 WebP 이미지 파일을 선택해 주세요.".into());
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(picked.base64.trim())
+                .map_err(error)?;
+            (ext, bytes)
+        }
+        #[cfg(not(any(desktop, target_os = "android")))]
+        {
+            let _ = app;
+            return Err("이 플랫폼에서는 아이콘 선택을 지원하지 않습니다.".into());
+        }
     };
-    let src = strip_windows_prefix(picked.into_path().map_err(error)?);
-    let ext = src
-        .extension()
-        .and_then(|v| v.to_str())
-        .unwrap_or("png")
-        .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "png" | "ico" | "svg" | "webp") || !src.is_file() {
-        return Err("PNG, ICO, SVG 또는 WebP 이미지 파일을 선택해 주세요.".into());
-    }
-    if std::fs::metadata(&src).map_err(error)?.len() > 4 * 1024 * 1024 {
-        return Err("아이콘 파일 크기는 4 MiB 이하여야 합니다.".into());
-    }
     std::fs::create_dir_all(&dir).map_err(error)?;
     let dest = dir.join(format!("custom-icon.{ext}"));
-    let bytes = std::fs::read(&src).map_err(error)?;
     let prev = update_config(&host, |config| {
         let entry = config
             .games
@@ -2093,31 +2401,19 @@ async fn app_pick_custom_icon(
     Ok(json!({ "cancelled": false, "path": dest }))
 }
 
-#[tauri::command]
-async fn app_export_library(
-    indexed_db_map_json: Option<String>,
-    app: tauri::AppHandle,
-    host: tauri::State<'_, Arc<Host>>,
-) -> Result<Value> {
-    let config = sync_config_from_disk(&host)?;
+async fn build_library_export_bytes(
+    host: &Host,
+    indexed_db_map_json: Option<&str>,
+) -> Result<(Vec<u8>, usize)> {
+    let config = sync_config_from_disk(host)?;
     let idb_map: serde_json::Map<String, Value> = match indexed_db_map_json {
-        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(raw).unwrap_or_default(),
         _ => serde_json::Map::new(),
     };
-    let file = app
-        .dialog()
-        .file()
-        .set_file_name("nll-library-backup.json")
-        .add_filter("JSON 라이브러리 백업", &["json"])
-        .blocking_save_file();
-    let Some(file) = file else {
-        return Ok(json!({ "cancelled": true }));
-    };
-    let path = file.into_path().map_err(error)?;
 
     let mut games_out = Vec::with_capacity(config.games.len());
     for entry in &config.games {
-        let store = open_game_store(&host, &entry.id).await?;
+        let store = open_game_store(host, &entry.id).await?;
         let idb_str = idb_map
             .get(&entry.id)
             .and_then(|v| serde_json::to_string(v).ok());
@@ -2140,25 +2436,14 @@ async fn app_export_library(
         "exportedAt": now_secs() * 1000,
         "games": games_out,
     });
-    atomic_file(&path, &serde_json::to_vec(&payload).map_err(error)?)?;
-    Ok(json!({ "saved": true, "path": path, "count": config.games.len() }))
+    Ok((
+        serde_json::to_vec(&payload).map_err(error)?,
+        config.games.len(),
+    ))
 }
 
-#[tauri::command]
-async fn app_pick_library_bundle(app: tauri::AppHandle) -> Result<Value> {
-    let file = app
-        .dialog()
-        .file()
-        .add_filter("JSON 라이브러리 백업", &["json"])
-        .blocking_pick_file();
-    let Some(file) = file else {
-        return Ok(json!({ "cancelled": true }));
-    };
-    let path = strip_windows_prefix(file.into_path().map_err(error)?);
-    if std::fs::metadata(&path).map_err(error)?.len() > 256 * 1024 * 1024 {
-        return Err("라이브러리 백업 파일 크기가 256 MiB를 초과합니다.".into());
-    }
-    let parsed: Value = serde_json::from_slice(&std::fs::read(&path).map_err(error)?).map_err(error)?;
+fn parse_library_bundle_bytes(bytes: &[u8]) -> Result<Value> {
+    let parsed: Value = serde_json::from_slice(bytes).map_err(error)?;
     if parsed.get("__nllLibraryBackupVersion").and_then(|v| v.as_u64()) != Some(1) {
         return Err("NLL 라이브러리 일괄 백업 파일(__nllLibraryBackupVersion: 1)이 아닙니다.".into());
     }
@@ -2167,6 +2452,95 @@ async fn app_pick_library_bundle(app: tauri::AppHandle) -> Result<Value> {
         .and_then(|v| v.as_array())
         .ok_or("라이브러리 백업에 게임 목록이 없습니다.")?;
     Ok(json!({ "cancelled": false, "games": games }))
+}
+
+#[tauri::command]
+async fn app_export_library(
+    indexed_db_map_json: Option<String>,
+    app: tauri::AppHandle,
+    host: tauri::State<'_, Arc<Host>>,
+) -> Result<Value> {
+    #[cfg(desktop)]
+    {
+        let file = app
+            .dialog()
+            .file()
+            .set_file_name("nll-library-backup.json")
+            .add_filter("JSON 라이브러리 백업", &["json"])
+            .blocking_save_file();
+        let Some(file) = file else {
+            return Ok(json!({ "cancelled": true }));
+        };
+        let path = file.into_path().map_err(error)?;
+        let (bytes, count) =
+            build_library_export_bytes(&host, indexed_db_map_json.as_deref()).await?;
+        atomic_file(&path, &bytes)?;
+        Ok(json!({ "saved": true, "path": path, "count": count }))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let (bytes, count) =
+            build_library_export_bytes(&host, indexed_db_map_json.as_deref()).await?;
+        let tmp_dir = host.directory.join("tmp");
+        std::fs::create_dir_all(&tmp_dir).map_err(error)?;
+        let tmp_path = tmp_dir.join(format!("library-{}.json", uuid::Uuid::new_v4().simple()));
+        atomic_file(&tmp_path, &bytes)?;
+        let src_str = tmp_path.to_string_lossy().into_owned();
+        let handle = app.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            handle.nll_android().save_text_file("nll-library-backup.json", "application/json", &src_str)
+        })
+        .await
+        .map_err(error)??;
+        let _ = std::fs::remove_file(&tmp_path);
+        if res.cancelled {
+            return Ok(json!({ "cancelled": true, "saved": false }));
+        }
+        Ok(json!({ "saved": true, "path": res.name, "count": count }))
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
+    {
+        let _ = (indexed_db_map_json, app, host);
+        Err("이 플랫폼에서는 라이브러리 백업을 지원하지 않습니다.".into())
+    }
+}
+
+#[tauri::command]
+async fn app_pick_library_bundle(app: tauri::AppHandle) -> Result<Value> {
+    #[cfg(desktop)]
+    {
+        let file = app
+            .dialog()
+            .file()
+            .add_filter("JSON 라이브러리 백업", &["json"])
+            .blocking_pick_file();
+        let Some(file) = file else {
+            return Ok(json!({ "cancelled": true }));
+        };
+        let path = strip_windows_prefix(file.into_path().map_err(error)?);
+        if std::fs::metadata(&path).map_err(error)?.len() > 256 * 1024 * 1024 {
+            return Err("라이브러리 백업 파일 크기가 256 MiB를 초과합니다.".into());
+        }
+        parse_library_bundle_bytes(&std::fs::read(&path).map_err(error)?)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.clone();
+        let picked = tokio::task::spawn_blocking(move || {
+            handle.nll_android().pick_text_file(256 * 1024 * 1024)
+        })
+        .await
+        .map_err(error)??;
+        if picked.cancelled {
+            return Ok(json!({ "cancelled": true }));
+        }
+        parse_library_bundle_bytes(picked.text.as_bytes())
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
+    {
+        let _ = app;
+        Err("이 플랫폼에서는 라이브러리 백업을 지원하지 않습니다.".into())
+    }
 }
 
 #[cfg(windows)]
@@ -2402,28 +2776,37 @@ async fn app_mcp_bridge_reply(
 
 #[tauri::command]
 fn app_open_restore_tool(app: tauri::AppHandle, host: tauri::State<Arc<Host>>) -> Result<()> {
-    let folder = host.directory.join("browser-tools");
-    std::fs::create_dir_all(&folder).map_err(error)?;
-    atomic_file(
-        &folder.join("localstorage-extractor.html"),
-        include_bytes!("../../localstorage-extractor.html"),
-    )?;
-    atomic_file(
-        &folder.join("browser-storage-restore.js"),
-        include_bytes!("../../browser-storage-restore.js"),
-    )?;
-    atomic_file(
-        &folder.join("browser-storage-bundle.js"),
-        include_bytes!("../../browser-storage-bundle.js"),
-    )?;
-    app.opener()
-        .open_path(
-            folder.join("localstorage-extractor.html").to_string_lossy(),
-            None::<&str>,
-        )
-        .map_err(error)
+    #[cfg(desktop)]
+    {
+        let folder = host.directory.join("browser-tools");
+        std::fs::create_dir_all(&folder).map_err(error)?;
+        atomic_file(
+            &folder.join("localstorage-extractor.html"),
+            include_bytes!("../../localstorage-extractor.html"),
+        )?;
+        atomic_file(
+            &folder.join("browser-storage-restore.js"),
+            include_bytes!("../../browser-storage-restore.js"),
+        )?;
+        atomic_file(
+            &folder.join("browser-storage-bundle.js"),
+            include_bytes!("../../browser-storage-bundle.js"),
+        )?;
+        app.opener()
+            .open_path(
+                folder.join("localstorage-extractor.html").to_string_lossy(),
+                None::<&str>,
+            )
+            .map_err(error)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, host);
+        Err("외부 브라우저 세이브 도구는 데스크톱에서만 열 수 있습니다.".into())
+    }
 }
 
+#[cfg(desktop)]
 fn validate_icon_rgba(rgba: &[u8], width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 || width > 256 || height > 256 {
         return Err("아이콘 크기는 1~256px 범위여야 합니다.".into());
@@ -2447,12 +2830,14 @@ fn clamp_zoom(zoom: f64) -> f64 {
     (base * 100.0).round() / 100.0
 }
 
+#[cfg(desktop)]
 fn rect_contains_point(rx: i32, ry: i32, rw: u32, rh: u32, px: i64, py: i64) -> bool {
     let x0 = rx as i64;
     let y0 = ry as i64;
     px >= x0 && px < x0 + rw as i64 && py >= y0 && py < y0 + rh as i64
 }
 
+#[cfg(desktop)]
 fn bounds_visible_on_monitors(bounds: &WindowBounds, monitors: &[tauri::Monitor]) -> bool {
     if bounds.width < 400
         || bounds.height < 300
@@ -2473,6 +2858,7 @@ fn bounds_visible_on_monitors(bounds: &WindowBounds, monitors: &[tauri::Monitor]
     })
 }
 
+#[cfg(desktop)]
 fn capture_window_bounds(
     window: &tauri::WebviewWindow,
     prev: Option<&WindowBounds>,
@@ -2552,9 +2938,17 @@ fn app_set_game_preferences(
 
 #[tauri::command]
 fn app_toggle_fullscreen(window: tauri::WebviewWindow) -> Result<bool> {
-    let next = !window.is_fullscreen().unwrap_or(false);
-    window.set_fullscreen(next).map_err(error)?;
-    Ok(next)
+    #[cfg(desktop)]
+    {
+        let next = !window.is_fullscreen().unwrap_or(false);
+        window.set_fullscreen(next).map_err(error)?;
+        Ok(next)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = window;
+        Ok(false)
+    }
 }
 
 #[tauri::command]
@@ -2565,7 +2959,10 @@ fn app_set_zoom(
     host: tauri::State<Arc<Host>>,
 ) -> Result<f64> {
     let clamped = clamp_zoom(zoom);
+    #[cfg(desktop)]
     window.set_zoom(clamped).map_err(error)?;
+    #[cfg(not(desktop))]
+    let _ = window;
     if let Some(game_id) = id {
         update_config(&host, |config| {
             if let Some(entry) = config.games.iter_mut().find(|g| g.id == game_id) {
@@ -2583,20 +2980,28 @@ fn app_open_game_folder(
     app: tauri::AppHandle,
     host: tauri::State<Arc<Host>>,
 ) -> Result<()> {
-    let config = sync_config_from_disk(&host)?;
-    let entry = config
-        .games
-        .iter()
-        .find(|g| g.id == id)
-        .ok_or("게임을 찾지 못했습니다.")?;
-    let folder = entry
-        .html_path
-        .parent()
-        .filter(|p| p.is_dir())
-        .ok_or("게임 폴더를 찾을 수 없습니다.")?;
-    app.opener()
-        .open_path(strip_windows_prefix(folder.to_path_buf()).to_string_lossy(), None::<&str>)
-        .map_err(error)
+    #[cfg(desktop)]
+    {
+        let config = sync_config_from_disk(&host)?;
+        let entry = config
+            .games
+            .iter()
+            .find(|g| g.id == id)
+            .ok_or("게임을 찾지 못했습니다.")?;
+        let folder = entry
+            .html_path
+            .parent()
+            .filter(|p| p.is_dir())
+            .ok_or("게임 폴더를 찾을 수 없습니다.")?;
+        app.opener()
+            .open_path(strip_windows_prefix(folder.to_path_buf()).to_string_lossy(), None::<&str>)
+            .map_err(error)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (id, app, host);
+        Err("모바일 환경에서는 폴더 열기를 지원하지 않습니다.".into())
+    }
 }
 
 #[tauri::command]
@@ -2604,16 +3009,21 @@ fn app_save_window_bounds(
     window: tauri::WebviewWindow,
     host: tauri::State<Arc<Host>>,
 ) -> Result<()> {
-    if host.testing || window.label() != "main" {
-        return Ok(());
+    #[cfg(desktop)]
+    {
+        if host.testing || window.label() != "main" {
+            return Ok(());
+        }
+        let prev = host.config.read().map_err(error)?.window_bounds.clone();
+        if let Some(bounds) = capture_window_bounds(&window, prev.as_ref()) {
+            update_config(&host, |config| {
+                config.window_bounds = Some(bounds.clone());
+                Ok(())
+            })?;
+        }
     }
-    let prev = host.config.read().map_err(error)?.window_bounds.clone();
-    if let Some(bounds) = capture_window_bounds(&window, prev.as_ref()) {
-        update_config(&host, |config| {
-            config.window_bounds = Some(bounds.clone());
-            Ok(())
-        })?;
-    }
+    #[cfg(not(desktop))]
+    let _ = (window, host);
     Ok(())
 }
 
@@ -2625,23 +3035,29 @@ fn app_set_window_chrome(
     icon_height: Option<u32>,
     window: tauri::WebviewWindow,
 ) -> Result<()> {
-    if let Some(raw_title) = title {
-        let trimmed = raw_title.trim();
-        if !trimmed.is_empty() {
-            window.set_title(trimmed).map_err(error)?;
+    #[cfg(desktop)]
+    {
+        if let Some(raw_title) = title {
+            let trimmed = raw_title.trim();
+            if !trimmed.is_empty() {
+                window.set_title(trimmed).map_err(error)?;
+            }
+        }
+        if let (Some(rgba), Some(w), Some(h)) = (icon_rgba, icon_width, icon_height) {
+            validate_icon_rgba(&rgba, w, h)?;
+            let image = tauri::image::Image::new_owned(rgba, w, h);
+            window.set_icon(image).map_err(error)?;
         }
     }
-    if let (Some(rgba), Some(w), Some(h)) = (icon_rgba, icon_width, icon_height) {
-        validate_icon_rgba(&rgba, w, h)?;
-        let image = tauri::image::Image::new_owned(rgba, w, h);
-        window.set_icon(image).map_err(error)?;
-    }
+    #[cfg(not(desktop))]
+    let _ = (title, icon_rgba, icon_width, icon_height, window);
     Ok(())
 }
 
 #[tauri::command]
 async fn app_check_update(
     _manual: Option<bool>,
+    app: tauri::AppHandle,
     host: tauri::State<'_, Arc<Host>>,
 ) -> Result<Value> {
     let config = sync_config_from_disk(&host)?;
@@ -2662,14 +3078,47 @@ async fn app_check_update(
             .map_err(error);
         }
     };
-    let result = updater::check_for_update_from_url(
-        updater::LATEST_MANIFEST_URL,
-        env!("CARGO_PKG_VERSION"),
-        &keys,
-        config.skipped_update_version.as_deref(),
-        false,
-    )
-    .await;
+    #[cfg(not(target_os = "android"))]
+    let result = {
+        let _ = app;
+        updater::check_for_update_from_url(
+            updater::LATEST_MANIFEST_URL,
+            env!("CARGO_PKG_VERSION"),
+            &keys,
+            config.skipped_update_version.as_deref(),
+            false,
+        )
+        .await
+    };
+    #[cfg(target_os = "android")]
+    let result = {
+        let handle = app.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            handle.nll_android().fetch_text(updater::LATEST_ANDROID_MANIFEST_URL, 256 * 1024)
+        })
+        .await
+        .map_err(error)?;
+        match fetched {
+            Ok(text) => updater::evaluate_manifest_bytes(
+                text.as_bytes(),
+                env!("CARGO_PKG_VERSION"),
+                &keys,
+                config.skipped_update_version.as_deref(),
+                false,
+            ),
+            Err(e) => updater::UpdateCheckResult {
+                ok: false,
+                configured: true,
+                available: false,
+                up_to_date: false,
+                skipped: false,
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                remote_version: None,
+                manifest: None,
+                error: Some(e),
+            },
+        }
+    };
     serde_json::to_value(result).map_err(error)
 }
 
@@ -2723,60 +3172,145 @@ async fn app_download_and_apply_update(
         return Err("현재 실행기보다 새 버전이 아닙니다.".into());
     }
     let keys = updater::embedded_public_keys()?;
-    let current_exe = strip_windows_prefix(std::env::current_exe().map_err(error)?);
 
-    let app_for_progress = app.clone();
-    let staged_tmp = updater::download_and_verify_to_temp(
-        &manifest,
-        &keys,
-        &current_exe,
-        false,
-        cfg!(windows),
-        move |evt| {
-            let _ = app_for_progress.emit("launcher-update-progress", &evt);
-        },
-    )
-    .await?;
+    #[cfg(not(target_os = "android"))]
+    {
+        let current_exe = strip_windows_prefix(std::env::current_exe().map_err(error)?);
 
-    let _ = app.emit(
-        "launcher-update-progress",
-        updater::UpdateProgressEvent {
-            phase: "applying".into(),
-            downloaded: manifest.size,
-            total: manifest.size,
-            percent: 100,
-        },
-    );
+        let app_for_progress = app.clone();
+        let staged_tmp = updater::download_and_verify_to_temp(
+            &manifest,
+            &keys,
+            &current_exe,
+            false,
+            cfg!(windows),
+            move |evt| {
+                let _ = app_for_progress.emit("launcher-update-progress", &evt);
+            },
+        )
+        .await?;
 
-    let stores: Vec<Arc<Store>> = host.stores.lock().await.values().cloned().collect();
-    for store in stores {
-        store.checkpoint().await?;
-    }
-    release_game_lock(&host);
-    host.closing.store(true, Ordering::SeqCst);
-    mcp::shutdown_mcp(&host).await;
+        let _ = app.emit(
+            "launcher-update-progress",
+            updater::UpdateProgressEvent {
+                phase: "applying".into(),
+                downloaded: manifest.size,
+                total: manifest.size,
+                percent: 100,
+            },
+        );
 
-    let old_exe = match updater::replace_executable_atomically(&current_exe, &staged_tmp) {
-        Ok(p) => p,
-        Err(e) => {
+        let stores: Vec<Arc<Store>> = host.stores.lock().await.values().cloned().collect();
+        for store in stores {
+            store.checkpoint().await?;
+        }
+        release_game_lock(&host);
+        host.closing.store(true, Ordering::SeqCst);
+        mcp::shutdown_mcp(&host).await;
+
+        let old_exe = match updater::replace_executable_atomically(&current_exe, &staged_tmp) {
+            Ok(p) => p,
+            Err(e) => {
+                host.closing.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = std::process::Command::new(&current_exe).spawn() {
+            let _ = std::fs::rename(&old_exe, &current_exe);
             host.closing.store(false, Ordering::SeqCst);
+            return Err(format!("새 버전 실행기 재시작에 실패했습니다: {e}"));
+        }
+
+        app.exit(0);
+        Ok(json!({ "restarting": true, "version": manifest.version }))
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        updater::verify_manifest_signatures(&manifest, &keys)?;
+        let _ = updater::validate_download_url(&manifest.download_url, false)?;
+        let cache_dir = app.path().app_cache_dir().map_err(error)?;
+        let updates_dir = cache_dir.join("updates");
+        std::fs::create_dir_all(&updates_dir).map_err(error)?;
+        let apk_dest = updates_dir.join("nll-update.apk");
+        let apk_dest_str = apk_dest.to_string_lossy().into_owned();
+
+        let _ = app.emit(
+            "launcher-update-progress",
+            updater::UpdateProgressEvent {
+                phase: "connecting".into(),
+                downloaded: 0,
+                total: manifest.size,
+                percent: 0,
+            },
+        );
+
+        let dl_handle = app.clone();
+        let dl_url = manifest.download_url.clone();
+        let dl_dest = apk_dest_str.clone();
+        let dl_size = manifest.size;
+        tokio::task::spawn_blocking(move || {
+            dl_handle
+                .nll_android()
+                .download_file(&dl_url, &dl_dest, dl_size.max(256 * 1024 * 1024))
+        })
+        .await
+        .map_err(error)??;
+
+        let _ = app.emit(
+            "launcher-update-progress",
+            updater::UpdateProgressEvent {
+                phase: "verifying".into(),
+                downloaded: manifest.size,
+                total: manifest.size,
+                percent: 100,
+            },
+        );
+
+        let verify_path = apk_dest.clone();
+        let verify_manifest = manifest.clone();
+        let verify_keys = keys;
+        let verify_res = tokio::task::spawn_blocking(move || {
+            updater::verify_downloaded_file(&verify_path, &verify_manifest, &verify_keys, false, false, true)
+        })
+        .await
+        .map_err(error)?;
+        if let Err(e) = verify_res {
+            let _ = std::fs::remove_file(&apk_dest);
             return Err(e);
         }
-    };
 
-    if let Err(e) = std::process::Command::new(&current_exe).spawn() {
-        let _ = std::fs::rename(&old_exe, &current_exe);
-        host.closing.store(false, Ordering::SeqCst);
-        return Err(format!("새 버전 실행기 재시작에 실패했습니다: {e}"));
+        let stores: Vec<Arc<Store>> = host.stores.lock().await.values().cloned().collect();
+        for store in stores {
+            store.checkpoint().await?;
+        }
+
+        let install_handle = app.clone();
+        let install_path = apk_dest_str;
+        let res = tokio::task::spawn_blocking(move || install_handle.nll_android().install_apk(&install_path))
+            .await
+            .map_err(error)??;
+
+        Ok(json!({
+            "androidInstaller": true,
+            "started": res.started,
+            "needsPermission": res.needs_permission,
+            "version": manifest.version
+        }))
     }
-
-    app.exit(0);
-    Ok(json!({ "restarting": true, "version": manifest.version }))
 }
 
 #[tauri::command]
 fn app_request_close(window: tauri::WebviewWindow) -> Result<()> {
-    window.close().map_err(error)
+    #[cfg(desktop)]
+    {
+        window.close().map_err(error)
+    }
+    #[cfg(not(desktop))]
+    {
+        window.emit("launcher-close-requested", ()).map_err(error)
+    }
 }
 
 #[tauri::command]
@@ -2785,6 +3319,7 @@ async fn app_exit(
     window: tauri::WebviewWindow,
     host: tauri::State<'_, Arc<Host>>,
 ) -> Result<()> {
+    #[cfg(desktop)]
     if !host.testing && window.label() == "main" {
         let prev = host
             .config
@@ -2798,6 +3333,8 @@ async fn app_exit(
             });
         }
     }
+    #[cfg(not(desktop))]
+    let _ = window;
     let stores: Vec<Arc<Store>> = host.stores.lock().await.values().cloned().collect();
     for store in stores {
         store.checkpoint().await?;
@@ -2805,6 +3342,11 @@ async fn app_exit(
     release_game_lock(&host);
     host.closing.store(true, Ordering::SeqCst);
     mcp::shutdown_mcp(&host).await;
+    #[cfg(target_os = "android")]
+    {
+        app.nll_android().finish_app(false)?;
+    }
+    #[cfg(not(target_os = "android"))]
     app.exit(0);
     Ok(())
 }
@@ -3018,6 +3560,7 @@ fn apply_resource_response(
     }
 }
 
+#[cfg(desktop)]
 fn handle_new_window(
     app: tauri::AppHandle,
     host: Arc<Host>,
@@ -3073,8 +3616,10 @@ fn handle_new_window(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(not(target_os = "android"))]
     updater::cleanup_old_exe_on_startup();
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(desktop)]
     if args.iter().any(|v| v == "--mcp-stdio") {
         let code = mcp::stdio::run_stdio_bridge(&args);
         if code != 0 {
@@ -3088,24 +3633,37 @@ pub fn run() {
             .and_then(|i| args.get(i + 1))
             .map(PathBuf::from)
     };
-    let test_directory = argument("--test-data");
+    let test_directory = if cfg!(desktop) { argument("--test-data") } else { None };
     let testing = test_directory.is_some();
-    let initial_game = argument("--game");
-    let initial_game_id = argument("--game-id").map(|p| p.to_string_lossy().into_owned());
-    let cli_mcp = args.iter().any(|v| v == "--mcp");
+    let initial_game = if cfg!(desktop) { argument("--game") } else { None };
+    let initial_game_id = if cfg!(desktop) {
+        argument("--game-id").map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let cli_mcp = cfg!(desktop) && args.iter().any(|v| v == "--mcp");
     let cli_launch_game_id = initial_game_id.clone();
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_nll_android::init());
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_dialog::init());
+    }
+    builder = builder
         .invoke_handler(tauri::generate_handler![
             app_info,
             app_pick_add_game,
+            app_pick_backup_text,
+            app_set_android_back_intercept,
             app_inspect_game_path,
             app_read_text_file_for_drop,
             app_add_game,
             app_select_game,
             app_rename_game,
             app_pick_replace_html,
+            app_apply_managed_replace,
             app_duplicate_profile,
             app_remove_game,
             app_set_auto_launch,
@@ -3195,6 +3753,7 @@ pub fn run() {
             if config.selected_game_id.is_none() {
                 config.selected_game_id = config.games.first().map(|g| g.id.clone());
             }
+            #[cfg(desktop)]
             let saved_bounds = config.window_bounds.clone();
             let initial_selected = config.selected_game_id.clone();
             let host = Arc::new(Host {
@@ -3229,41 +3788,52 @@ pub fn run() {
                 } else if let Some(id) = initial_selected {
                     let _ = activate_game_store(&host, &id).await;
                 }
+                #[cfg(desktop)]
                 let _ = mcp::reconcile_mcp(&host).await;
                 Result::Ok(())
             })?;
             app.manage(host.clone());
-            let profile = directory.join("webview-profile");
-            let popup_seq = Arc::new(AtomicU64::new(1));
             let res_host = host.clone();
+            #[cfg(desktop)]
+            let profile = directory.join("webview-profile");
+            #[cfg(desktop)]
+            let popup_seq = Arc::new(AtomicU64::new(1));
+            #[cfg(desktop)]
             let nw_app = app.handle().clone();
+            #[cfg(desktop)]
             let nw_host = host.clone();
+            #[cfg(desktop)]
             let nw_seq = popup_seq.clone();
-            let main_window = tauri::WebviewWindowBuilder::new(
+            let mut window_builder = tauri::WebviewWindowBuilder::new(
                 app,
                 "main",
                 tauri::WebviewUrl::App("launcher.html".into()),
             )
-            .title("NLL 실행기")
-            .inner_size(1440.0, 900.0)
-            .visible(!testing || args.iter().any(|v| v == "--show"))
-            .data_directory(profile)
-            .additional_browser_args(
-                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
-            )
-            .on_new_window(move |url, features| {
-                handle_new_window(
-                    nw_app.clone(),
-                    nw_host.clone(),
-                    nw_seq.clone(),
-                    url,
-                    features,
-                )
-            })
             .on_web_resource_request(move |request, response| {
                 apply_resource_response(&res_host, &request, response);
-            })
-            .build()?;
+            });
+            #[cfg(desktop)]
+            {
+                window_builder = window_builder
+                    .title("NLL 실행기")
+                    .inner_size(1440.0, 900.0)
+                    .visible(!testing || args.iter().any(|v| v == "--show"))
+                    .data_directory(profile)
+                    .additional_browser_args(
+                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
+                    )
+                    .on_new_window(move |url, features| {
+                        handle_new_window(
+                            nw_app.clone(),
+                            nw_host.clone(),
+                            nw_seq.clone(),
+                            url,
+                            features,
+                        )
+                    });
+            }
+            let main_window = window_builder.build()?;
+            #[cfg(desktop)]
             if !testing
                 && let Some(bounds) = saved_bounds
                 && let Ok(monitors) = main_window.available_monitors()
@@ -3278,9 +3848,14 @@ pub fn run() {
                         .set_position(tauri::PhysicalPosition::new(bounds.x, bounds.y));
                 }
             }
+            #[cfg(not(desktop))]
+            let _ = main_window;
             Ok(())
-        })
-        .on_window_event(|window, event| {
+        });
+
+    #[cfg(desktop)]
+    {
+        builder = builder.on_window_event(|window, event| {
             if window.label() != "main" {
                 return;
             }
@@ -3317,7 +3892,10 @@ pub fn run() {
                 },
                 _ => {}
             }
-        })
+        });
+    }
+
+    builder
         .run(tauri::generate_context!())
         .expect("Tauri launcher failed");
 }

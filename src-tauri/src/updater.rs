@@ -3,6 +3,7 @@ use fips204::{
     ml_dsa_87,
     traits::{SerDes, Verifier},
 };
+#[cfg(not(target_os = "android"))]
 use futures_util::StreamExt;
 use rsa::{
     PublicKey,
@@ -15,15 +16,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
-    path::{Path, PathBuf},
-    time::Duration,
+    io::Read,
+    path::Path,
 };
+#[cfg(not(target_os = "android"))]
+use std::{io::Write, path::PathBuf, time::Duration};
+use url::Url;
 
 pub const REPO_OWNER: &str = "mythmiracle";
 pub const REPO_NAME: &str = "nll";
 pub const LATEST_MANIFEST_URL: &str =
     "https://github.com/mythmiracle/nll/releases/latest/download/latest.json";
+pub const LATEST_ANDROID_MANIFEST_URL: &str =
+    "https://github.com/mythmiracle/nll/releases/latest/download/latest-android.json";
 pub const DEFAULT_RELEASES_URL: &str =
     "https://github.com/mythmiracle/nll/releases";
 const SIGN_CONTEXT: &[u8] = b"nll-release-v1";
@@ -197,8 +202,8 @@ pub fn verify_manifest_signatures(
     Ok(())
 }
 
-pub fn validate_download_url(raw: &str, allow_localhost: bool) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|e| format!("잘못된 다운로드 URL: {e}"))?;
+pub fn validate_download_url(raw: &str, allow_localhost: bool) -> Result<Url, String> {
+    let url = Url::parse(raw.trim()).map_err(|e| format!("잘못된 다운로드 URL: {e}"))?;
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     if allow_localhost && (host == "127.0.0.1" || host == "localhost") {
         if url.scheme() == "http" || url.scheme() == "https" {
@@ -222,13 +227,13 @@ pub fn validate_download_url(raw: &str, allow_localhost: bool) -> Result<reqwest
     Err(format!("허용되지 않은 다운로드 호스트입니다: {host}"))
 }
 
-pub fn validate_release_url(raw: &str) -> Result<reqwest::Url, String> {
+pub fn validate_release_url(raw: &str) -> Result<Url, String> {
     let candidate = if raw.trim().is_empty() {
         DEFAULT_RELEASES_URL
     } else {
         raw.trim()
     };
-    let url = reqwest::Url::parse(candidate).map_err(|e| format!("잘못된 릴리스 URL: {e}"))?;
+    let url = Url::parse(candidate).map_err(|e| format!("잘못된 릴리스 URL: {e}"))?;
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     let repo_prefix = format!("/{REPO_OWNER}/{REPO_NAME}");
     if url.scheme() != "https"
@@ -248,6 +253,183 @@ pub fn is_newer_version(current: &str, remote: &str) -> Result<bool, String> {
     Ok(rem > cur)
 }
 
+pub fn evaluate_manifest_bytes(
+    bytes: &[u8],
+    current_version: &str,
+    keys: &PublicKeyBundle,
+    skipped_version: Option<&str>,
+    allow_localhost: bool,
+) -> UpdateCheckResult {
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return UpdateCheckResult {
+            ok: false,
+            configured: true,
+            available: false,
+            up_to_date: false,
+            skipped: false,
+            current_version: current_version.to_string(),
+            remote_version: None,
+            manifest: None,
+            error: Some("매니페스트 크기가 제한을 초과했습니다.".into()),
+        };
+    }
+
+    let manifest: ReleaseManifest = match serde_json::from_slice(bytes) {
+        Ok(m) => m,
+        Err(e) => {
+            return UpdateCheckResult {
+                ok: false,
+                configured: true,
+                available: false,
+                up_to_date: false,
+                skipped: false,
+                current_version: current_version.to_string(),
+                remote_version: None,
+                manifest: None,
+                error: Some(format!("매니페스트 JSON 파싱 실패: {e}")),
+            };
+        }
+    };
+
+    if let Err(e) = verify_manifest_signatures(&manifest, keys) {
+        return UpdateCheckResult {
+            ok: false,
+            configured: true,
+            available: false,
+            up_to_date: false,
+            skipped: false,
+            current_version: current_version.to_string(),
+            remote_version: Some(manifest.version),
+            manifest: None,
+            error: Some(e),
+        };
+    }
+
+    if let Err(e) = validate_download_url(&manifest.download_url, allow_localhost) {
+        return UpdateCheckResult {
+            ok: false,
+            configured: true,
+            available: false,
+            up_to_date: false,
+            skipped: false,
+            current_version: current_version.to_string(),
+            remote_version: Some(manifest.version),
+            manifest: None,
+            error: Some(e),
+        };
+    }
+
+    let newer = match is_newer_version(current_version, &manifest.version) {
+        Ok(v) => v,
+        Err(e) => {
+            return UpdateCheckResult {
+                ok: false,
+                configured: true,
+                available: false,
+                up_to_date: false,
+                skipped: false,
+                current_version: current_version.to_string(),
+                remote_version: Some(manifest.version),
+                manifest: None,
+                error: Some(e),
+            };
+        }
+    };
+
+    if !newer {
+        return UpdateCheckResult {
+            ok: true,
+            configured: true,
+            available: false,
+            up_to_date: true,
+            skipped: false,
+            current_version: current_version.to_string(),
+            remote_version: Some(manifest.version),
+            manifest: None,
+            error: None,
+        };
+    }
+
+    let is_skipped = skipped_version
+        .map(|s| s.trim().trim_start_matches('v') == manifest.version.trim().trim_start_matches('v'))
+        .unwrap_or(false);
+
+    UpdateCheckResult {
+        ok: true,
+        configured: true,
+        available: true,
+        up_to_date: false,
+        skipped: is_skipped,
+        current_version: current_version.to_string(),
+        remote_version: Some(manifest.version.clone()),
+        manifest: Some(manifest),
+        error: None,
+    }
+}
+
+pub fn verify_downloaded_file(
+    path: &Path,
+    manifest: &ReleaseManifest,
+    keys: &PublicKeyBundle,
+    allow_localhost: bool,
+    require_pe_magic: bool,
+    require_zip_magic: bool,
+) -> Result<(), String> {
+    verify_manifest_signatures(manifest, keys)?;
+    let _ = validate_download_url(&manifest.download_url, allow_localhost)?;
+
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("다운로드된 업데이트 파일을 열지 못했습니다: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("다운로드된 파일 정보 조회 실패: {e}"))?;
+    if meta.len() > MAX_UPDATE_BYTES || meta.len() != manifest.size {
+        return Err(format!(
+            "다운로드 크기가 서명된 매니페스트 크기와 일치하지 않습니다 (수신: {}B, 기대: {}B).",
+            meta.len(),
+            manifest.size
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    let mut first_two = [0u8; 2];
+    let mut first_len = 0usize;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("업데이트 파일 읽기 실패: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if first_len < 2 {
+            let take = (2 - first_len).min(n);
+            first_two[first_len..first_len + take].copy_from_slice(&buf[..take]);
+            first_len += take;
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    if require_pe_magic && (first_len < 2 || &first_two != b"MZ") {
+        return Err("다운로드된 파일이 유효한 Windows 실행 파일(PE)이 아닙니다.".into());
+    }
+    if require_zip_magic && (first_len < 2 || &first_two != b"PK") {
+        return Err("다운로드된 파일이 유효한 Android 패키지(APK)가 아닙니다.".into());
+    }
+
+    let actual_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !actual_sha.eq_ignore_ascii_case(&manifest.sha256) {
+        return Err("다운로드된 파일의 SHA-256 무결성 검증에 실패했습니다.".into());
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn build_http_client(
     allow_localhost: bool,
     timeout: Duration,
@@ -270,6 +452,7 @@ pub fn build_http_client(
         .map_err(|e| format!("HTTP 클라이언트 초기화 실패: {e}"))
 }
 
+#[cfg(not(target_os = "android"))]
 pub async fn check_for_update_from_url(
     manifest_url: &str,
     current_version: &str,
@@ -389,99 +572,16 @@ pub async fn check_for_update_from_url(
         }
     };
 
-    let manifest: ReleaseManifest = match serde_json::from_slice(&bytes) {
-        Ok(m) => m,
-        Err(e) => {
-            return UpdateCheckResult {
-                ok: false,
-                configured: true,
-                available: false,
-                up_to_date: false,
-                skipped: false,
-                current_version: current_version.to_string(),
-                remote_version: None,
-                manifest: None,
-                error: Some(format!("매니페스트 JSON 파싱 실패: {e}")),
-            };
-        }
-    };
-
-    if let Err(e) = verify_manifest_signatures(&manifest, keys) {
-        return UpdateCheckResult {
-            ok: false,
-            configured: true,
-            available: false,
-            up_to_date: false,
-            skipped: false,
-            current_version: current_version.to_string(),
-            remote_version: Some(manifest.version),
-            manifest: None,
-            error: Some(e),
-        };
-    }
-
-    if let Err(e) = validate_download_url(&manifest.download_url, allow_localhost) {
-        return UpdateCheckResult {
-            ok: false,
-            configured: true,
-            available: false,
-            up_to_date: false,
-            skipped: false,
-            current_version: current_version.to_string(),
-            remote_version: Some(manifest.version),
-            manifest: None,
-            error: Some(e),
-        };
-    }
-
-    let newer = match is_newer_version(current_version, &manifest.version) {
-        Ok(v) => v,
-        Err(e) => {
-            return UpdateCheckResult {
-                ok: false,
-                configured: true,
-                available: false,
-                up_to_date: false,
-                skipped: false,
-                current_version: current_version.to_string(),
-                remote_version: Some(manifest.version),
-                manifest: None,
-                error: Some(e),
-            };
-        }
-    };
-
-    if !newer {
-        return UpdateCheckResult {
-            ok: true,
-            configured: true,
-            available: false,
-            up_to_date: true,
-            skipped: false,
-            current_version: current_version.to_string(),
-            remote_version: Some(manifest.version),
-            manifest: None,
-            error: None,
-        };
-    }
-
-    let is_skipped = skipped_version
-        .map(|s| s.trim().trim_start_matches('v') == manifest.version.trim().trim_start_matches('v'))
-        .unwrap_or(false);
-
-    UpdateCheckResult {
-        ok: true,
-        configured: true,
-        available: true,
-        up_to_date: false,
-        skipped: is_skipped,
-        current_version: current_version.to_string(),
-        remote_version: Some(manifest.version.clone()),
-        manifest: Some(manifest),
-        error: None,
-    }
+    evaluate_manifest_bytes(
+        &bytes,
+        current_version,
+        keys,
+        skipped_version,
+        allow_localhost,
+    )
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
     let probe = dir.join(format!(".nll-write-probe-{}", uuid::Uuid::new_v4().simple()));
     fs::write(&probe, b"ok").map_err(|e| {
@@ -494,6 +594,7 @@ pub fn ensure_dir_writable(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 pub async fn download_and_verify_to_temp<F>(
     manifest: &ReleaseManifest,
     keys: &PublicKeyBundle,
@@ -627,12 +728,14 @@ where
     Ok(tmp_path)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn old_backup_path_for(exe_path: &Path) -> PathBuf {
     let mut os = exe_path.as_os_str().to_os_string();
     os.push(".old");
     PathBuf::from(os)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn replace_executable_atomically(
     current_exe: &Path,
     staged_tmp: &Path,
@@ -653,6 +756,7 @@ pub fn replace_executable_atomically(
     Ok(old_exe)
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn cleanup_old_exe_on_startup() {
     let Ok(exe) = std::env::current_exe() else {
         return;

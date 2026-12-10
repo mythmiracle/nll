@@ -41,7 +41,10 @@
   let activeTab = 'overview';
   let mobileShowDetail = false;
   let pendingDuplicatePick = null;
+  let pendingZipChoice = null;
   let pendingBackupText = null;
+  let lastBackIntercept = null;
+  const isAndroid = () => Boolean(info?.isAndroid);
   const LAUNCHER_TITLE = 'NLL 실행기';
   const LAUNCHER_ICON_URL = 'vendor/nll-icon.png';
   const iconRgbaCache = new Map();
@@ -516,23 +519,67 @@
     return window.NllStorageBundle.createScopedIndexedDB(win.indexedDB, prefix, win.IDBDatabase?.prototype);
   };
 
-  function closeAllModals() {
+  const ALL_MODAL_IDS = [
+    'modal-duplicate',
+    'modal-pick-zip-html',
+    'modal-duplicate-profile',
+    'modal-rename',
+    'modal-note',
+    'modal-browser-tools',
+    'modal-remove',
+    'confirm-clear-modal',
+    'modal-unresolved-markers',
+    'modal-cmdk',
+    'modal-app-settings',
+    'modal-shortcut',
+    'modal-update',
+  ];
+
+  function syncAndroidBackIntercept() {
+    if (!isAndroid()) return;
+    const anyModalOpen = ALL_MODAL_IDS.some(id => {
+      const el = $(id);
+      return el && !el.classList.contains('hidden');
+    }) || !$('modal-guide')?.classList.contains('hidden');
+    const menuOpen = Boolean($('game-menu') || $('game-confirm-modal'));
+    const detailOpen = window.innerWidth < 768 && Boolean(selectedGame()) && mobileShowDetail;
+    const enabled = Boolean(anyModalOpen || menuOpen || bridge.frame || detailOpen);
+    if (enabled === lastBackIntercept) return;
+    lastBackIntercept = enabled;
+    invoke('app_set_android_back_intercept', { enabled }).catch(() => {});
+  }
+
+  function applyPlatformUi() {
+    const android = isAndroid();
     for (const id of [
-      'modal-duplicate',
-      'modal-duplicate-profile',
-      'modal-rename',
-      'modal-note',
-      'modal-browser-tools',
-      'modal-remove',
-      'confirm-clear-modal',
-      'modal-unresolved-markers',
-      'modal-cmdk',
-      'modal-app-settings',
-      'modal-shortcut',
-      'modal-update',
+      'row-create-shortcut',
+      'row-open-game-folder',
+      'settings-advanced-card',
+      'btn-open-external-extractor',
+      'btn-open-restore-tool',
+      'btn-cmdk',
     ]) {
-      $(id).classList.add('hidden');
+      $(id)?.classList.toggle('hidden', android);
     }
+    const replaceBtn = $('btn-replace-html');
+    if (replaceBtn) replaceBtn.textContent = android ? 'HTML / ZIP 변경...' : 'HTML 변경...';
+    const replaceDesc = $('replace-html-desc');
+    if (replaceDesc) {
+      replaceDesc.textContent = android
+        ? '새 버전의 HTML 파일 또는 게임 폴더 ZIP으로 연결을 교체합니다. 기존 세이브와 설정은 그대로 이어집니다.'
+        : '새 버전의 HTML 파일로 연결만 바꿉니다. 기존 세이브와 설정은 그대로 이어집니다.';
+    }
+    const installBtn = $('btn-update-install');
+    if (installBtn && !updateApplying) {
+      installBtn.textContent = android ? '지금 다운로드 및 업데이트' : '지금 업데이트 및 재시작';
+    }
+  }
+
+  function closeAllModals() {
+    for (const id of ALL_MODAL_IDS) {
+      $(id)?.classList.add('hidden');
+    }
+    syncAndroidBackIntercept();
   }
 
   function renderResponsive() {
@@ -545,12 +592,13 @@
       $('sidebar-panel').classList.toggle('hidden', hasGame && mobileShowDetail);
       $('detail-panel').classList.toggle('hidden', hasGame && !mobileShowDetail);
     }
+    syncAndroidBackIntercept();
   }
 
   function renderMcpUi() {
     if (!info) return;
     if (info.mcpStatus) mcpStatus = info.mcpStatus;
-    const adv = !!info.config?.advancedMode;
+    const adv = !!info.config?.advancedMode && !isAndroid();
     const swAdv = $('switch-advanced-mode');
     if (swAdv) {
       swAdv.dataset.on = String(adv);
@@ -647,6 +695,7 @@
 
   function render() {
     if (!info) return;
+    applyPlatformUi();
     renderMcpUi();
     const dbg = !!info.config?.debugMode;
     if (dbg) debugUnlocked = true;
@@ -1041,9 +1090,11 @@
       await refreshSnapshots();
       render();
       $('launcher-main-container').style.display = '';
+      syncAndroidBackIntercept();
     } finally {
       bridge.suspended = false;
       overlay(null);
+      syncAndroidBackIntercept();
     }
   }
   bridge.returnToLauncher = returnToLauncher;
@@ -1108,10 +1159,12 @@
       });
       playStartedAt = Date.now();
       playGameId = g?.id || info?.activeGameId || null;
+      syncAndroidBackIntercept();
       return frame;
     } finally {
       launching = false;
       overlay(null);
+      syncAndroidBackIntercept();
     }
   }
   bridge.launchConfiguredGame = launch;
@@ -1155,6 +1208,7 @@
         bridge.frame.focus({ preventScroll: true });
       } catch (_) {}
     }
+    syncAndroidBackIntercept();
     return true;
   }
   bridge.closeMenu = () => closeGameMenu(true);
@@ -1400,9 +1454,13 @@
 
     const divider2 = document.createElement('div');
     divider2.className = 'game-menu-divider';
-    menu.append(header, divider, audioRow, zoomRow, divider2);
+    if (isAndroid()) {
+      menu.append(header, divider, audioRow, divider2);
+    } else {
+      menu.append(header, divider, audioRow, zoomRow, divider2);
+    }
 
-    for (const [label, fn] of [
+    const menuActions = [
       [
         'NLL 실행기로 돌아가기',
         async () => {
@@ -1426,13 +1484,15 @@
         },
       ],
       ['이 게임 백업 저장', exportBackup],
-      [
-        '게임 폴더 열기',
-        () => {
-          const current = selectedGame();
-          if (current) return invoke('app_open_game_folder', { id: current.id });
-        },
-      ],
+      ...(!isAndroid()
+        ? [[
+            '게임 폴더 열기',
+            () => {
+              const current = selectedGame();
+              if (current) return invoke('app_open_game_folder', { id: current.id });
+            },
+          ]]
+        : []),
       [
         '프로그램 종료',
         async () => {
@@ -1445,7 +1505,8 @@
           if (ok) await invoke('app_request_close');
         },
       ],
-    ]) {
+    ];
+    for (const [label, fn] of menuActions) {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'game-menu-item';
@@ -1461,6 +1522,7 @@
     menu.style.left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)) + 'px';
     menu.style.top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8)) + 'px';
     menu.focus({ preventScroll: true });
+    syncAndroidBackIntercept();
   };
 
   async function captureCurrentIdbJson(gameId) {
@@ -1768,8 +1830,71 @@
   }
   bridge.importBackup = importBackup;
 
+  function openZipHtmlPicker(opts) {
+    pendingZipChoice = opts;
+    const isAdd = opts.mode === 'add';
+    $('zip-modal-title').textContent = isAdd ? '새 게임 HTML 선택' : '변경할 게임 HTML 선택';
+    $('zip-name-field').classList.toggle('hidden', !isAdd);
+    if (isAdd) {
+      $('input-zip-game-name').value = opts.suggestedName || '새 게임';
+    }
+    $('btn-zip-confirm').textContent = isAdd ? '추가하기' : '변경하기';
+    const list = $('zip-html-candidates');
+    list.replaceChildren();
+    (opts.htmlCandidates || []).forEach((rel, idx) => {
+      const label = document.createElement('label');
+      label.className =
+        'flex items-center gap-2.5 p-2.5 rounded-lg hairline cursor-pointer hover:bg-[var(--bg-hover)] text-xs';
+      label.style.background = 'var(--bg-app)';
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'zip-html-entry';
+      radio.value = rel;
+      radio.checked = idx === 0;
+      const span = document.createElement('span');
+      span.className = 'font-mono break-all';
+      span.textContent = rel;
+      label.append(radio, span);
+      list.append(label);
+    });
+    $('modal-pick-zip-html').classList.remove('hidden');
+  }
+
+  async function addManagedGameEntry(stagingDir, entryRel, name) {
+    overlay('새 게임과 독립 저장공간을 준비하는 중...');
+    try {
+      await bridge.flushAll();
+      await invoke('app_add_game', { stagingDir, entryRel, name });
+      await refresh();
+      await createSession();
+      activeTab = 'overview';
+      mobileShowDetail = true;
+      render();
+      toast(`'${name}' 게임을 추가했습니다.`);
+    } finally {
+      overlay(null);
+    }
+  }
+
   async function inspectAndAddPicked(picked) {
     if (!picked || picked.cancelled) return;
+    if (picked.managed) {
+      const candidates = Array.isArray(picked.htmlCandidates) ? picked.htmlCandidates : [];
+      if (!candidates.length) {
+        throw new Error('가져온 파일에서 실행 가능한 HTML을 찾지 못했습니다.');
+      }
+      if (candidates.length === 1) {
+        await addManagedGameEntry(picked.stagingDir, candidates[0], picked.suggestedName || '새 게임');
+      } else {
+        openZipHtmlPicker({
+          mode: 'add',
+          stagingDir: picked.stagingDir,
+          htmlCandidates: candidates,
+          suggestedName: picked.suggestedName || '새 게임',
+        });
+      }
+      return;
+    }
     if (picked.duplicateOf) {
       pendingDuplicatePick = picked;
       $('dup-existing-name').textContent = picked.duplicateOf.name;
@@ -2018,22 +2143,35 @@
     }
   });
 
-  const updateProgressListener = window.__TAURI__.event.listen('launcher-update-progress', event => {
-    const p = event?.payload || {};
+  function applyUpdateProgressUi(p) {
     const wrap = $('update-progress-wrap');
     if (wrap) wrap.classList.remove('hidden');
-    const pct = Math.max(0, Math.min(100, Number(p.percent || 0)));
+    const pct = Math.max(0, Math.min(100, Number(p?.percent || 0)));
     if ($('update-progress-bar')) $('update-progress-bar').style.width = `${pct}%`;
     if ($('update-progress-pct')) $('update-progress-pct').textContent = `${pct}%`;
     const labels = {
       connecting: '릴리스 서버에 연결하는 중...',
-      downloading: `업데이트 다운로드 중 (${bytes(p.downloaded || 0)} / ${bytes(p.total || 0)})`,
+      downloading: `업데이트 다운로드 중 (${bytes(p?.downloaded || 0)} / ${bytes(p?.total || 0)})`,
       verifying: 'ML-DSA-87 + RSA-4096-PSS · SHA-256 검증 중...',
       applying: '세이브 안전 저장 및 실행 파일 교체 중...',
     };
     if ($('update-progress-text')) {
-      $('update-progress-text').textContent = labels[p.phase] || '업데이트 처리 중...';
+      $('update-progress-text').textContent = labels[p?.phase] || '업데이트 처리 중...';
     }
+  }
+
+  const updateProgressListener = window.__TAURI__.event.listen('launcher-update-progress', event => {
+    applyUpdateProgressUi(event?.payload || {});
+  });
+
+  window.addEventListener('nll-android-download-progress', event => {
+    const d = event?.detail || {};
+    applyUpdateProgressUi({
+      phase: 'downloading',
+      downloaded: d.downloaded || 0,
+      total: d.total || 0,
+      percent: d.percent || 0,
+    });
   });
 
   function renderUpdateSettingsUi() {
@@ -2185,7 +2323,23 @@
     $('btn-update-close-x').disabled = true;
     try {
       await bridge.flushAll();
-      await invoke('app_download_and_apply_update', { manifest: pendingUpdateManifest });
+      const applyRes = await invoke('app_download_and_apply_update', { manifest: pendingUpdateManifest });
+      if (applyRes?.androidInstaller) {
+        updateApplying = false;
+        $('btn-update-install').disabled = false;
+        $('btn-update-skip').disabled = false;
+        $('btn-update-later').disabled = false;
+        $('btn-update-close-x').disabled = false;
+        if (applyRes.needsPermission) {
+          const msg = '안드로이드 설정에서 이 앱의 "출처를 알 수 없는 앱 설치"를 허용한 뒤 다시 업데이트를 눌러 주세요.';
+          errBox.textContent = msg;
+          errBox.classList.remove('hidden');
+          toast(msg, true);
+        } else {
+          $('update-progress-text').textContent = '안드로이드 업데이트 설치 창을 열었습니다.';
+          toast('서명 검증 완료! 안드로이드 설치 창에서 업데이트를 완료해 주세요.');
+        }
+      }
     } catch (err) {
       updateApplying = false;
       $('btn-update-install').disabled = false;
@@ -2530,7 +2684,19 @@
     action('btn-launch-game', launch);
     action('btn-exit-app', () => invoke('app_request_close'));
     action('btn-export-backup', exportBackup);
-    action('btn-import-backup', () => $('fallback-backup-input').click());
+    async function pickAndImportBackupFlow() {
+      if (!info?.activeGameId) throw new Error('백업을 불러올 게임을 먼저 선택해 주세요.');
+      if (isAndroid()) {
+        const picked = await invoke('app_pick_backup_text');
+        if (!picked?.cancelled && picked?.text) {
+          await importBackup(picked.text, { interactive: true });
+        }
+        return;
+      }
+      $('fallback-backup-input').click();
+    }
+
+    action('btn-import-backup', pickAndImportBackupFlow);
 
     $('fallback-backup-input').addEventListener('change', async event => {
       const file = event.target.files[0];
@@ -2557,10 +2723,43 @@
       if (raw) await importBackup(raw, { interactive: true, skipUnresolvedMarkers: true });
     });
 
-    action('btn-browser-import-now', () => {
+    action('btn-browser-import-now', async () => {
       if (!info?.activeGameId) throw new Error('백업을 불러올 게임을 먼저 선택해 주세요.');
       $('modal-browser-tools').classList.add('hidden');
-      $('fallback-backup-input').click();
+      await pickAndImportBackupFlow();
+    });
+
+    $('form-pick-zip-html')?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const choice = pendingZipChoice;
+      if (!choice) return;
+      const pickedRadio = $('zip-html-candidates')?.querySelector('input[name="zip-html-entry"]:checked');
+      const entryRel = pickedRadio?.value || choice.htmlCandidates?.[0];
+      if (!entryRel) return;
+      pendingZipChoice = null;
+      $('modal-pick-zip-html').classList.add('hidden');
+      try {
+        if (choice.mode === 'add') {
+          const name = $('input-zip-game-name').value.trim() || choice.suggestedName || '새 게임';
+          await addManagedGameEntry(choice.stagingDir, entryRel, name);
+        } else {
+          overlay('게임 파일을 변경하는 중...');
+          try {
+            await invoke('app_apply_managed_replace', {
+              id: choice.gameId,
+              stagingDir: choice.stagingDir,
+              entryRel,
+            });
+            await refresh();
+            render();
+            toast('게임 파일을 변경했습니다. 기존 세이브는 그대로 유지됩니다.');
+          } finally {
+            overlay(null);
+          }
+        }
+      } catch (err) {
+        toast(err?.message || String(err), true);
+      }
     });
 
     action('btn-dup-goto', async () => {
@@ -2663,11 +2862,19 @@
       if (!g) return;
       if (bridge.frame) await returnToLauncher();
       const res = await invoke('app_pick_replace_html', { id: g.id });
-      if (!res.cancelled) {
-        await refresh();
-        render();
-        toast('게임 HTML 파일을 변경했습니다. 기존 세이브는 그대로 유지됩니다.');
+      if (!res || res.cancelled) return;
+      if (res.needsHtmlChoice) {
+        openZipHtmlPicker({
+          mode: 'replace',
+          gameId: g.id,
+          stagingDir: res.stagingDir,
+          htmlCandidates: res.htmlCandidates || [],
+        });
+        return;
       }
+      await refresh();
+      render();
+      toast('게임 HTML 파일을 변경했습니다. 기존 세이브는 그대로 유지됩니다.');
     });
 
     action('btn-create-snapshot', async () => {
@@ -3061,6 +3268,7 @@
     });
     for (const id of [
       'modal-duplicate',
+      'modal-pick-zip-html',
       'modal-duplicate-profile',
       'modal-rename',
       'modal-note',
@@ -3073,9 +3281,54 @@
       'modal-shortcut',
     ]) {
       $(id).addEventListener('click', e => {
-        if (e.target.id === id) $(id).classList.add('hidden');
+        if (e.target.id === id) {
+          $(id).classList.add('hidden');
+          syncAndroidBackIntercept();
+        }
       });
     }
+    if (typeof MutationObserver === 'function') {
+      const modalObs = new MutationObserver(() => syncAndroidBackIntercept());
+      for (const id of [...ALL_MODAL_IDS, 'modal-guide']) {
+        const el = $(id);
+        if (el) modalObs.observe(el, { attributes: true, attributeFilter: ['class'] });
+      }
+    }
+    window.addEventListener('nll-android-back', () => {
+      if (!isAndroid()) return;
+      if (!$('modal-guide')?.classList.contains('hidden')) {
+        dismissGuideModal();
+        syncAndroidBackIntercept();
+        return;
+      }
+      const hasModal = ALL_MODAL_IDS.some(id => {
+        const el = $(id);
+        return el && !el.classList.contains('hidden');
+      });
+      if (hasModal) {
+        closeAllModals();
+        return;
+      }
+      if ($('game-confirm-modal')) {
+        const cancel = $('game-confirm-modal').querySelector('.game-confirm-cancel');
+        if (cancel) cancel.click();
+        else $('game-confirm-modal').remove();
+        syncAndroidBackIntercept();
+        return;
+      }
+      if ($('game-menu')) {
+        closeGameMenu(true);
+        return;
+      }
+      if (bridge.frame) {
+        bridge.openMenu(Math.round(window.innerWidth / 2), Math.round(window.innerHeight / 2));
+        return;
+      }
+      if (window.innerWidth < 768 && mobileShowDetail) {
+        mobileShowDetail = false;
+        renderResponsive();
+      }
+    });
     $('modal-update')?.addEventListener('click', e => {
       if (e.target.id === 'modal-update' && !updateApplying) {
         $('modal-update').classList.add('hidden');
@@ -3178,6 +3431,7 @@
     $('launcher-main-container').style.display = '';
     render();
     renderUpdateSettingsUi();
+    syncAndroidBackIntercept();
     overlay(null);
     restoreLauncherWindowChrome();
 
