@@ -271,6 +271,36 @@ pub(crate) fn effective_mcp_port(raw: u16) -> u16 {
     }
 }
 
+pub(crate) fn blocked_local_ports(host: &Host) -> HashSet<u16> {
+    let mut ports = HashSet::new();
+    if let Ok(cfg) = host.config.read() {
+        let configured = effective_mcp_port(cfg.mcp.port);
+        if configured != 0 {
+            ports.insert(configured);
+        }
+    }
+    let state = host.mcp.snapshot_state();
+    for p in [state.hub_port, state.worker_port, state.configured_port] {
+        if p != 0 {
+            ports.insert(p);
+        }
+    }
+    let json_path = host.directory.join("mcp-instances.json");
+    if let Ok(raw) = std::fs::read(&json_path)
+        && let Ok(records) = serde_json::from_slice::<Vec<McpInstanceRecord>>(&raw)
+    {
+        for rec in records {
+            if rec.hub_port != 0 {
+                ports.insert(rec.hub_port);
+            }
+            if rec.worker_port != 0 {
+                ports.insert(rec.worker_port);
+            }
+        }
+    }
+    ports
+}
+
 pub(crate) fn should_activate_mcp(host: &Host, cfg: &McpConfig) -> bool {
     if let Some(over) = host.mcp.get_session_override() {
         return over;

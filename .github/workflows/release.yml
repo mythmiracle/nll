@@ -136,9 +136,11 @@ jobs:
         run: |
           node --check tauri-web/app.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check tauri-web/game-host.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check scripts/bump-version.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test tests/storage-session.cjs tests/game-host-audio.cjs tests/mcp-agent.cjs
+          node --test tests/storage-session.cjs tests/game-host-audio.cjs tests/mcp-agent.cjs tests/local-proxy.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/browser-storage-bundle.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

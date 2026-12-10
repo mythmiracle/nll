@@ -26,6 +26,43 @@
     async flushAll() {
       if (bridge.session) await bridge.session.flush();
     },
+    async localProxy({ url, method = 'GET', headers = [], body = null, timeoutMs = 120000 }) {
+      const metaBytes = new TextEncoder().encode(
+        JSON.stringify({ url, method, headers, timeoutMs })
+      );
+      const bodyView =
+        body instanceof Uint8Array
+          ? body
+          : body instanceof ArrayBuffer
+            ? new Uint8Array(body)
+            : ArrayBuffer.isView(body)
+              ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+              : new Uint8Array(0);
+      const frame = new Uint8Array(4 + metaBytes.byteLength + bodyView.byteLength);
+      new DataView(frame.buffer).setUint32(0, metaBytes.byteLength, true);
+      frame.set(metaBytes, 4);
+      if (bodyView.byteLength) frame.set(bodyView, 4 + metaBytes.byteLength);
+
+      const resFrame = await invoke('app_local_proxy', frame.buffer);
+      if (!(resFrame instanceof ArrayBuffer) || resFrame.byteLength < 4) {
+        throw new Error('Invalid local proxy response frame');
+      }
+      const resMetaLen = new DataView(resFrame).getUint32(0, true);
+      if (!resMetaLen || 4 + resMetaLen > resFrame.byteLength) {
+        throw new Error('Invalid local proxy metadata length');
+      }
+      const resMeta = JSON.parse(
+        new TextDecoder('utf-8', { fatal: true }).decode(
+          new Uint8Array(resFrame, 4, resMetaLen)
+        )
+      );
+      return {
+        status: resMeta.status,
+        statusText: resMeta.statusText || '',
+        headers: Array.isArray(resMeta.headers) ? resMeta.headers : [],
+        body: resFrame.slice(4 + resMetaLen),
+      };
+    },
   });
   bridge.gameStorage = createLauncherCompatibility(bridge);
 

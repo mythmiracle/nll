@@ -20,6 +20,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_nll_android::NllAndroidExt;
 use tauri_plugin_opener::OpenerExt;
 
+mod local_proxy;
 mod mcp;
 mod updater;
 
@@ -3583,6 +3584,18 @@ async fn app_exit(
 }
 
 #[tauri::command]
+async fn app_local_proxy(
+    request: tauri::ipc::Request<'_>,
+    host: tauri::State<'_, Arc<Host>>,
+) -> Result<tauri::ipc::Response> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Binary proxy request required".into());
+    };
+    let frame = local_proxy::handle_proxy_command(&host, bytes).await?;
+    Ok(tauri::ipc::Response::new(frame))
+}
+
+#[tauri::command]
 async fn app_collect(host: tauri::State<'_, Arc<Host>>) -> Result<Value> {
     let active_id = current_game_id(&host)?;
     ensure_not_locked_elsewhere(&host, &active_id)?;
@@ -4038,6 +4051,7 @@ pub fn run() {
             app_exit,
             app_test_report,
             app_test_import_legacy,
+            app_local_proxy,
             app_collect
         ])
         .setup(move |app| {

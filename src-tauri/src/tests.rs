@@ -1694,3 +1694,226 @@ fn rewrite_game_html_raw_fast_path_matches_standard_for_plain_html() {
         assert_eq!(fast, std_out);
     }
 }
+
+#[test]
+fn local_proxy_validates_loopback_and_blocks_ssrf_and_mcp_ports() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = new_test_host(dir.path());
+    update_config(&host, |c| {
+        c.mcp.port = 39120;
+        Ok(())
+    })
+    .unwrap();
+    std::fs::write(
+        dir.path().join("mcp-instances.json"),
+        r#"[{"instanceId":"inst_other","pid":1234,"workerPort":49511,"hubPort":39121,"isHub":false,"activeGameId":null,"gameName":null,"running":false,"paused":false,"startedAt":1}]"#,
+    )
+    .unwrap();
+    let blocked = mcp::blocked_local_ports(&host);
+
+    for ok_url in [
+        "http://127.0.0.1:8189/api/image/health",
+        "http://localhost:8189/api/anima/settings",
+        "http://[::1]:11434/api/tags",
+    ] {
+        let target = local_proxy::validate_loopback_target(
+            &local_proxy::LocalProxyMeta {
+                url: ok_url.into(),
+                method: "get".into(),
+                headers: vec![
+                    ("Origin".into(), "http://tauri.localhost".into()),
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Sec-Fetch-Site".into(), "cross-site".into()),
+                ],
+                timeout_ms: None,
+            },
+            &blocked,
+        )
+        .unwrap();
+        assert!(target.origin.starts_with("http://"));
+        assert!(!target.origin.contains("tauri.localhost"));
+        assert_eq!(target.headers.len(), 1);
+        assert_eq!(target.headers[0].0, "Content-Type");
+    }
+
+    for bad_url in [
+        "https://127.0.0.1:8189/api/image/health",
+        "http://192.168.0.10:8189/api/image/health",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://0.0.0.0:8189/api/image/health",
+        "http://tauri.localhost/launcher.html",
+        "http://example.com/data",
+        "http://user:pass@127.0.0.1:8189/api",
+        "http://127.0.0.1:39120/mcp",
+        "http://localhost:49511/mcp",
+        "http://127.0.0.1:39121/mcp",
+    ] {
+        assert!(
+            local_proxy::validate_loopback_target(
+                &local_proxy::LocalProxyMeta {
+                    url: bad_url.into(),
+                    method: "POST".into(),
+                    headers: vec![],
+                    timeout_ms: None,
+                },
+                &blocked,
+            )
+            .is_err(),
+            "expected rejection for {bad_url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn local_proxy_forwards_post_binary_headers_and_satisfies_strict_loopback_cors_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let expected_origin = format!("http://127.0.0.1:{port}");
+
+    let server = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end = None;
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos);
+                    break;
+                }
+            }
+            let h_end = header_end.unwrap();
+            let req_head = std::str::from_utf8(&buf[..h_end]).unwrap().to_string();
+            let origin_line = req_head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("origin:"))
+                .unwrap_or("")
+                .to_string();
+            let origin_val = origin_line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+            if origin_val != expected_origin {
+                sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                continue;
+            }
+            let cl = req_head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                .and_then(|l| l.split_once(':'))
+                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut body = buf[h_end + 4..].to_vec();
+            while body.len() < cl {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(cl);
+
+            if req_head.starts_with("POST /echo ") {
+                let mut res = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Echo-Origin: {origin_val}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                res.extend_from_slice(&body);
+                sock.write_all(&res).await.unwrap();
+            } else if req_head.starts_with("GET /chunked ") {
+                sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n7\r\n-world!\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            } else {
+                sock.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://example.com/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = new_test_host(dir.path());
+
+    // 1) Full binary IPC handle_proxy_command (desktop reqwest path) with strict CORS Origin rewrite
+    let bin_body = vec![0x89u8, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x10];
+    let req_meta = serde_json::to_vec(&serde_json::json!({
+        "url": format!("http://127.0.0.1:{port}/echo"),
+        "method": "POST",
+        "headers": [
+            ["Origin", "http://tauri.localhost"],
+            ["Content-Type", "application/octet-stream"]
+        ]
+    }))
+    .unwrap();
+    let mut frame = (req_meta.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(&req_meta);
+    frame.extend_from_slice(&bin_body);
+    let res_frame = local_proxy::handle_proxy_command(&host, &frame).await.unwrap();
+    let rmeta_len = u32::from_le_bytes(res_frame[..4].try_into().unwrap()) as usize;
+    let rmeta: local_proxy::LocalProxyResponseMeta =
+        serde_json::from_slice(&res_frame[4..4 + rmeta_len]).unwrap();
+    assert_eq!(rmeta.status, 200);
+    assert_eq!(&res_frame[4 + rmeta_len..], bin_body.as_slice());
+
+    // 2) Redirects are NOT followed (prevents redirecting out of loopback)
+    let redir_target = local_proxy::validate_loopback_target(
+        &local_proxy::LocalProxyMeta {
+            url: format!("http://127.0.0.1:{port}/redir"),
+            method: "GET".into(),
+            headers: vec![],
+            timeout_ms: None,
+        },
+        &std::collections::HashSet::new(),
+    )
+    .unwrap();
+    let (redir_meta, _) = local_proxy::execute_local_proxy(redir_target, vec![])
+        .await
+        .unwrap();
+    assert_eq!(redir_meta.status, 302);
+
+    // 3) Android/raw HTTP/1.1 path handles Content-Length POST and Transfer-Encoding: chunked GET
+    let raw_post_target = local_proxy::validate_loopback_target(
+        &local_proxy::LocalProxyMeta {
+            url: format!("http://127.0.0.1:{port}/echo"),
+            method: "POST".into(),
+            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+            timeout_ms: None,
+        },
+        &std::collections::HashSet::new(),
+    )
+    .unwrap();
+    let (raw_post_meta, raw_post_body) =
+        local_proxy::send_raw_http1(raw_post_target, bin_body.clone())
+            .await
+            .unwrap();
+    assert_eq!(raw_post_meta.status, 200);
+    assert_eq!(raw_post_body, bin_body);
+
+    let chunked_target = local_proxy::validate_loopback_target(
+        &local_proxy::LocalProxyMeta {
+            url: format!("http://127.0.0.1:{port}/chunked"),
+            method: "GET".into(),
+            headers: vec![],
+            timeout_ms: None,
+        },
+        &std::collections::HashSet::new(),
+    )
+    .unwrap();
+    let (chunked_meta, chunked_body) = local_proxy::send_raw_http1(chunked_target, vec![])
+        .await
+        .unwrap();
+    assert_eq!(chunked_meta.status, 200);
+    assert_eq!(chunked_body, b"hello-world!");
+
+    server.await.unwrap();
+}

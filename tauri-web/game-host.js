@@ -333,4 +333,506 @@
     try { const engine = window.__WML__?.engine || window.__wmlE; if (engine) bridge.attachGameAutosave(engine); } catch (_) {}
   };
   window.addEventListener('load', bind);
+
+  function installLocalHttpProxy() {
+    if (typeof bridge.localProxy !== 'function') return;
+
+    const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+    const isLoopbackHttpUrl = rawUrl => {
+      try {
+        const base =
+          (typeof document !== 'undefined' && document.baseURI) ||
+          (typeof location !== 'undefined' && location.href) ||
+          'http://tauri.localhost/';
+        const parsed = new URL(String(rawUrl), base);
+        if (parsed.protocol !== 'http:') return null;
+        if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+        return parsed.href;
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const headersToPairs = headersLike => {
+      const pairs = [];
+      if (!headersLike) return pairs;
+      try {
+        const h = headersLike instanceof Headers ? headersLike : new Headers(headersLike);
+        h.forEach((v, k) => pairs.push([k, v]));
+      } catch (_) {
+        if (Array.isArray(headersLike)) {
+          for (const item of headersLike) {
+            if (Array.isArray(item) && item.length >= 2) pairs.push([String(item[0]), String(item[1])]);
+          }
+        } else if (typeof headersLike === 'object') {
+          for (const [k, v] of Object.entries(headersLike)) pairs.push([String(k), String(v)]);
+        }
+      }
+      return pairs;
+    };
+
+    const serializeBody = async (rawBody, headerPairs) => {
+      if (rawBody === undefined || rawBody === null) return null;
+      const hasContentType = () => headerPairs.some(([k]) => k.toLowerCase() === 'content-type');
+      const setContentTypeIfMissing = mime => {
+        if (mime && !hasContentType()) headerPairs.push(['content-type', mime]);
+      };
+      if (typeof rawBody === 'string') {
+        setContentTypeIfMissing('text/plain;charset=UTF-8');
+        return new TextEncoder().encode(rawBody);
+      }
+      if (typeof URLSearchParams !== 'undefined' && rawBody instanceof URLSearchParams) {
+        setContentTypeIfMissing('application/x-www-form-urlencoded;charset=UTF-8');
+        return new TextEncoder().encode(rawBody.toString());
+      }
+      if (typeof FormData !== 'undefined' && rawBody instanceof FormData && typeof Response !== 'undefined') {
+        const tmp = new Response(rawBody);
+        setContentTypeIfMissing(tmp.headers.get('content-type'));
+        return new Uint8Array(await tmp.arrayBuffer());
+      }
+      if (typeof Blob !== 'undefined' && rawBody instanceof Blob) {
+        setContentTypeIfMissing(rawBody.type);
+        return new Uint8Array(await rawBody.arrayBuffer());
+      }
+      if (rawBody instanceof ArrayBuffer) return new Uint8Array(rawBody);
+      if (ArrayBuffer.isView(rawBody)) {
+        return new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+      }
+      if (
+        typeof ReadableStream !== 'undefined' &&
+        rawBody instanceof ReadableStream &&
+        typeof Response !== 'undefined'
+      ) {
+        return new Uint8Array(await new Response(rawBody).arrayBuffer());
+      }
+      return new TextEncoder().encode(String(rawBody));
+    };
+
+    const makeAbortError = () => {
+      try {
+        return new DOMException('The user aborted a request.', 'AbortError');
+      } catch (_) {
+        const err = new Error('The user aborted a request.');
+        err.name = 'AbortError';
+        return err;
+      }
+    };
+
+    if (typeof window.fetch === 'function') {
+      const origFetch = window.fetch;
+      window.fetch = async function (input, init = undefined) {
+        const isReq = typeof Request !== 'undefined' && input instanceof Request;
+        const targetUrl = isLoopbackHttpUrl(
+          isReq ? input.url : input instanceof URL ? input.href : String(input)
+        );
+        if (!targetUrl) return origFetch.call(this, input, init);
+
+        const signal = init?.signal !== undefined ? init.signal : isReq ? input.signal : undefined;
+        if (signal?.aborted) throw makeAbortError();
+
+        const method = String(init?.method || (isReq && input.method) || 'GET').toUpperCase();
+        const headerSource =
+          init?.headers !== undefined ? init.headers : isReq ? input.headers : undefined;
+        const headers = headersToPairs(headerSource);
+
+        let bodyBytes = null;
+        if (method !== 'GET' && method !== 'HEAD') {
+          if (init && Object.prototype.hasOwnProperty.call(init, 'body')) {
+            bodyBytes = await serializeBody(init.body, headers);
+          } else if (isReq && input.body !== null) {
+            bodyBytes = new Uint8Array(await input.clone().arrayBuffer());
+          }
+        }
+
+        let onAbort = null;
+        let proxyResult;
+        try {
+          const proxyPromise = bridge.localProxy({
+            url: targetUrl,
+            method,
+            headers,
+            body: bodyBytes,
+          });
+          if (signal && typeof signal.addEventListener === 'function') {
+            const abortPromise = new Promise((_, reject) => {
+              onAbort = () => reject(makeAbortError());
+              signal.addEventListener('abort', onAbort, { once: true });
+            });
+            proxyResult = await Promise.race([proxyPromise, abortPromise]);
+          } else {
+            proxyResult = await proxyPromise;
+          }
+        } catch (error) {
+          if (error?.name === 'AbortError') throw error;
+          const fetchErr = new TypeError('Failed to fetch');
+          fetchErr.cause = error;
+          throw fetchErr;
+        } finally {
+          if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onAbort);
+          }
+        }
+
+        const resHeaders = new Headers();
+        for (const [k, v] of proxyResult.headers || []) {
+          try {
+            resHeaders.append(k, v);
+          } catch (_) {}
+        }
+        const nullBodyStatus =
+          proxyResult.status === 204 || proxyResult.status === 205 || proxyResult.status === 304;
+        const response = new Response(nullBodyStatus ? null : proxyResult.body, {
+          status: proxyResult.status,
+          statusText: proxyResult.statusText || '',
+          headers: resHeaders,
+        });
+        try {
+          Object.defineProperty(response, 'url', { value: targetUrl, configurable: true });
+        } catch (_) {}
+        return response;
+      };
+    }
+
+    if (typeof window.XMLHttpRequest === 'function') {
+      const OrigXHR = window.XMLHttpRequest;
+      const XHR_EVENTS = [
+        'readystatechange',
+        'loadstart',
+        'progress',
+        'load',
+        'error',
+        'abort',
+        'timeout',
+        'loadend',
+      ];
+
+      class ProxiedXMLHttpRequest {
+        constructor() {
+          this._native = new OrigXHR();
+          this._listeners = new Map();
+          this._onHandlers = {};
+          this._isProxy = false;
+          this._method = 'GET';
+          this._url = '';
+          this._headers = [];
+          this._readyState = 0;
+          this._status = 0;
+          this._statusText = '';
+          this._resHeaders = [];
+          this._bodyBuffer = new ArrayBuffer(0);
+          this._responseTextCache = null;
+          this._overrideMime = '';
+          this._responseType = '';
+          this._timeout = 0;
+          this._withCredentials = false;
+          this._aborted = false;
+          this._inFlight = false;
+          this._timeoutId = null;
+
+          for (const type of XHR_EVENTS) {
+            this._native.addEventListener(type, ev => {
+              if (!this._isProxy) this._emit(type, ev);
+            });
+          }
+        }
+
+        addEventListener(type, listener) {
+          if (typeof listener !== 'function') return;
+          if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+          this._listeners.get(type).add(listener);
+        }
+
+        removeEventListener(type, listener) {
+          this._listeners.get(type)?.delete(listener);
+        }
+
+        _emit(type, rawEvent) {
+          const event =
+            rawEvent && typeof rawEvent === 'object'
+              ? rawEvent
+              : typeof Event === 'function'
+                ? new Event(type)
+                : { type, target: this, currentTarget: this };
+          const handler = this._onHandlers[`on${type}`];
+          if (typeof handler === 'function') {
+            try {
+              handler.call(this, event);
+            } catch (_) {}
+          }
+          const set = this._listeners.get(type);
+          if (set) {
+            for (const fn of [...set]) {
+              try {
+                fn.call(this, event);
+              } catch (_) {}
+            }
+          }
+        }
+
+        open(method, url, asyncFlag = true, user = null, password = null) {
+          this._clearTimer();
+          this._aborted = false;
+          this._inFlight = false;
+          this._headers = [];
+          this._status = 0;
+          this._statusText = '';
+          this._resHeaders = [];
+          this._bodyBuffer = new ArrayBuffer(0);
+          this._responseTextCache = null;
+
+          const targetUrl = asyncFlag !== false ? isLoopbackHttpUrl(url) : null;
+          if (targetUrl) {
+            this._isProxy = true;
+            this._method = String(method || 'GET').toUpperCase();
+            this._url = targetUrl;
+            this._readyState = 1;
+            this._emit('readystatechange');
+            return;
+          }
+
+          this._isProxy = false;
+          this._url = String(url);
+          this._method = String(method || 'GET').toUpperCase();
+          if (user !== null || password !== null) {
+            return this._native.open(method, url, asyncFlag, user, password);
+          }
+          return this._native.open(method, url, asyncFlag);
+        }
+
+        setRequestHeader(name, value) {
+          if (this._isProxy) {
+            if (this._readyState !== 1) throw new Error('InvalidStateError');
+            this._headers.push([String(name), String(value)]);
+            return;
+          }
+          return this._native.setRequestHeader(name, value);
+        }
+
+        overrideMimeType(mime) {
+          if (this._isProxy) {
+            this._overrideMime = String(mime || '');
+            return;
+          }
+          return this._native.overrideMimeType(mime);
+        }
+
+        getAllResponseHeaders() {
+          if (!this._isProxy) return this._native.getAllResponseHeaders();
+          if (this._readyState < 2 || !this._resHeaders.length) return '';
+          return (
+            this._resHeaders.map(([k, v]) => `${k.toLowerCase()}: ${v}`).join('\r\n') + '\r\n'
+          );
+        }
+
+        getResponseHeader(name) {
+          if (!this._isProxy) return this._native.getResponseHeader(name);
+          if (this._readyState < 2) return null;
+          const target = String(name || '').toLowerCase();
+          const vals = this._resHeaders
+            .filter(([k]) => k.toLowerCase() === target)
+            .map(([, v]) => v);
+          return vals.length ? vals.join(', ') : null;
+        }
+
+        _clearTimer() {
+          if (this._timeoutId !== null) {
+            clearTimeout(this._timeoutId);
+            this._timeoutId = null;
+          }
+        }
+
+        abort() {
+          if (!this._isProxy) return this._native.abort();
+          this._clearTimer();
+          this._aborted = true;
+          const wasRunning = this._inFlight;
+          this._inFlight = false;
+          this._status = 0;
+          this._statusText = '';
+          this._readyState = 4;
+          if (wasRunning) {
+            this._emit('readystatechange');
+            this._emit('abort');
+            this._emit('loadend');
+          }
+          this._readyState = 0;
+        }
+
+        async send(body = null) {
+          if (!this._isProxy) return this._native.send(body);
+          if (this._readyState !== 1 || this._inFlight) throw new Error('InvalidStateError');
+          this._inFlight = true;
+          this._aborted = false;
+          let timedOut = false;
+          this._emit('loadstart');
+
+          const reqHeaders = [...this._headers];
+          const reqTimeout = this._timeout > 0 ? this._timeout : 120000;
+          let timeoutPromise = null;
+          if (this._timeout > 0) {
+            timeoutPromise = new Promise((_, reject) => {
+              this._timeoutId = setTimeout(() => {
+                timedOut = true;
+                reject(new Error('Request timed out'));
+              }, this._timeout);
+            });
+          }
+
+          try {
+            const payload =
+              this._method === 'GET' || this._method === 'HEAD'
+                ? null
+                : await serializeBody(body, reqHeaders);
+            if (this._aborted || timedOut) return;
+
+            const proxyPromise = bridge.localProxy({
+              url: this._url,
+              method: this._method,
+              headers: reqHeaders,
+              body: payload,
+              timeoutMs: reqTimeout,
+            });
+            const res = timeoutPromise
+              ? await Promise.race([proxyPromise, timeoutPromise])
+              : await proxyPromise;
+
+            if (this._aborted || timedOut) return;
+            this._clearTimer();
+            this._inFlight = false;
+            this._status = res.status;
+            this._statusText = res.statusText || '';
+            this._resHeaders = Array.isArray(res.headers) ? res.headers : [];
+            this._bodyBuffer = res.body instanceof ArrayBuffer ? res.body : new ArrayBuffer(0);
+            this._responseTextCache = null;
+
+            this._readyState = 2;
+            this._emit('readystatechange');
+            if (this._aborted) return;
+            this._readyState = 3;
+            this._emit('readystatechange');
+            if (this._aborted) return;
+            this._readyState = 4;
+            this._emit('readystatechange');
+            this._emit('load');
+            this._emit('loadend');
+          } catch (_) {
+            this._clearTimer();
+            if (this._aborted) return;
+            this._inFlight = false;
+            this._status = 0;
+            this._statusText = '';
+            this._readyState = 4;
+            this._emit('readystatechange');
+            this._emit(timedOut ? 'timeout' : 'error');
+            this._emit('loadend');
+          }
+        }
+
+        _decodeText() {
+          if (this._responseTextCache === null) {
+            this._responseTextCache = new TextDecoder('utf-8').decode(this._bodyBuffer);
+          }
+          return this._responseTextCache;
+        }
+
+        get readyState() {
+          return this._isProxy ? this._readyState : this._native.readyState;
+        }
+        get status() {
+          return this._isProxy ? this._status : this._native.status;
+        }
+        get statusText() {
+          return this._isProxy ? this._statusText : this._native.statusText;
+        }
+        get responseURL() {
+          return this._isProxy ? (this._readyState >= 2 ? this._url : '') : this._native.responseURL;
+        }
+        get responseText() {
+          if (!this._isProxy) return this._native.responseText;
+          if (this._responseType !== '' && this._responseType !== 'text') {
+            throw new Error('InvalidStateError');
+          }
+          return this._readyState >= 3 ? this._decodeText() : '';
+        }
+        get response() {
+          if (!this._isProxy) return this._native.response;
+          if (this._readyState !== 4 && this._responseType !== '' && this._responseType !== 'text') {
+            return null;
+          }
+          switch (this._responseType) {
+            case 'arraybuffer':
+              return this._bodyBuffer;
+            case 'blob': {
+              const ct =
+                this._overrideMime || this.getResponseHeader('content-type') || '';
+              return new Blob([this._bodyBuffer], ct ? { type: ct } : undefined);
+            }
+            case 'json':
+              try {
+                return JSON.parse(this._decodeText());
+              } catch (_) {
+                return null;
+              }
+            default:
+              return this._decodeText();
+          }
+        }
+        get responseXML() {
+          return this._isProxy ? null : this._native.responseXML;
+        }
+        get responseType() {
+          return this._isProxy ? this._responseType : this._native.responseType;
+        }
+        set responseType(v) {
+          this._responseType = String(v || '');
+          this._native.responseType = v;
+        }
+        get timeout() {
+          return this._isProxy ? this._timeout : this._native.timeout;
+        }
+        set timeout(v) {
+          this._timeout = Math.max(0, Number(v) || 0);
+          this._native.timeout = this._timeout;
+        }
+        get withCredentials() {
+          return this._isProxy ? this._withCredentials : this._native.withCredentials;
+        }
+        set withCredentials(v) {
+          this._withCredentials = Boolean(v);
+          this._native.withCredentials = this._withCredentials;
+        }
+        get upload() {
+          return this._native.upload;
+        }
+      }
+
+      for (const evtName of XHR_EVENTS) {
+        const prop = `on${evtName}`;
+        Object.defineProperty(ProxiedXMLHttpRequest.prototype, prop, {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return this._onHandlers[prop] || null;
+          },
+          set(fn) {
+            this._onHandlers[prop] = typeof fn === 'function' ? fn : null;
+          },
+        });
+      }
+      ProxiedXMLHttpRequest.UNSENT = 0;
+      ProxiedXMLHttpRequest.OPENED = 1;
+      ProxiedXMLHttpRequest.HEADERS_RECEIVED = 2;
+      ProxiedXMLHttpRequest.LOADING = 3;
+      ProxiedXMLHttpRequest.DONE = 4;
+      ProxiedXMLHttpRequest.prototype.UNSENT = 0;
+      ProxiedXMLHttpRequest.prototype.OPENED = 1;
+      ProxiedXMLHttpRequest.prototype.HEADERS_RECEIVED = 2;
+      ProxiedXMLHttpRequest.prototype.LOADING = 3;
+      ProxiedXMLHttpRequest.prototype.DONE = 4;
+
+      window.XMLHttpRequest = ProxiedXMLHttpRequest;
+    }
+  }
+
+  installLocalHttpProxy();
 })();
