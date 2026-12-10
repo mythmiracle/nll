@@ -17,6 +17,18 @@ const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 pkg.version = raw;
 fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
 
+const pkgLockPath = path.join(root, 'package-lock.json');
+if (fs.existsSync(pkgLockPath)) {
+  const pkgLock = JSON.parse(fs.readFileSync(pkgLockPath, 'utf8'));
+  if (pkg.name) pkgLock.name = pkg.name;
+  pkgLock.version = raw;
+  if (pkgLock.packages && pkgLock.packages['']) {
+    if (pkg.name) pkgLock.packages[''].name = pkg.name;
+    pkgLock.packages[''].version = raw;
+  }
+  fs.writeFileSync(pkgLockPath, JSON.stringify(pkgLock, null, 2) + '\n', 'utf8');
+}
+
 const tauriConfPath = path.join(root, 'src-tauri', 'tauri.conf.json');
 const tauriConf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
 tauriConf.version = raw;
@@ -40,4 +52,4 @@ if (fs.existsSync(lockPath)) {
   fs.writeFileSync(lockPath, lockNext, 'utf8');
 }
 
-console.log(`버전을 ${raw}로 동기화했습니다: package.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml, src-tauri/Cargo.lock`);
+console.log(`버전을 ${raw}로 동기화했습니다: package.json, package-lock.json, src-tauri/tauri.conf.json, src-tauri/Cargo.toml, src-tauri/Cargo.lock`);

@@ -1,7 +1,7 @@
 {
   "name": "nll-launcher",
   "private": true,
-  "version": "0.10.0",
+  "version": "0.11.0",
   "scripts": {
     "tauri": "tauri",
     "prepare:tauri": "node scripts/prepare-tauri.cjs && tailwindcss -i tauri-web/launcher.css --content tauri-web/launcher.html,tauri-web/app.js -o tauri-web/vendor/launcher.css --minify"
