@@ -2136,11 +2136,12 @@ dependencies = [
 name = "launcher-storage"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "hex",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.3",
  "tokio",
  "uuid",
 ]
@@ -2394,6 +2395,7 @@ version = "0.10.0"
 dependencies = [
  "base64 0.23.1",
  "fips204",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "launcher-storage",

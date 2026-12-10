@@ -10,7 +10,7 @@ impl Store {
         self.run(|inner| {
             inner
                 .connection
-                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")
                 .map_err(db_error)
         })
         .await
@@ -76,10 +76,14 @@ impl Store {
                     blobs.insert(p.hash.clone());
                 }
             }
-            for (id, _) in all {
-                if !keep.contains(&id) {
-                    tx.execute("DELETE FROM prototype_commits WHERE id=?1", [id])
-                        .map_err(db_error)?;
+            {
+                let mut delete_commit = tx
+                    .prepare_cached("DELETE FROM prototype_commits WHERE id=?1")
+                    .map_err(db_error)?;
+                for (id, _) in all {
+                    if !keep.contains(&id) {
+                        delete_commit.execute([id]).map_err(db_error)?;
+                    }
                 }
             }
             let mut removed_blobs = 0;
@@ -98,15 +102,21 @@ impl Store {
                         .collect::<std::result::Result<_, _>>()
                         .map_err(db_error)?
                 };
+                let mut delete_stmt = tx
+                    .prepare_cached(&format!("DELETE FROM {table} WHERE {column}=?1"))
+                    .map_err(db_error)?;
                 for value in values {
                     if !retained.contains(&value) {
-                        *count += tx
-                            .execute(&format!("DELETE FROM {table} WHERE {column}=?1"), [value])
-                            .map_err(db_error)?;
+                        *count += delete_stmt.execute([value]).map_err(db_error)?;
                     }
                 }
             }
             tx.commit().map_err(db_error)?;
+            if removed_blobs > 0 || removed_values > 0 {
+                let _ = inner
+                    .connection
+                    .execute_batch("PRAGMA incremental_vacuum(200); PRAGMA optimize;");
+            }
             inner.checked.retain(|key, _| blobs.contains(key));
             Ok(json!({"removedBlobs":removed_blobs,"removedValues":removed_values}))
         })
@@ -234,7 +244,8 @@ impl Store {
                         let data: Vec<u8> = source_tx.query_row("SELECT data FROM chunk_blobs WHERE hash=?1", [&part.hash], |r| r.get(0)).map_err(db_error)?;
                         if data.len()!=part.bytes || hash(&data)!=part.hash { return Err("Legacy chunk SHA-256 mismatch".into()); }
                         bytes.extend_from_slice(&data);
-                        tx.execute("INSERT INTO chunk_blobs(hash,data,created_at) VALUES(?1,?2,?3) ON CONFLICT(hash) DO UPDATE SET data=excluded.data",params![part.hash,data,now_ms()]).map_err(db_error)?;
+                        let (stored, codec) = encode_blob(&data);
+                        tx.execute("INSERT INTO chunk_blobs(hash,data,created_at,codec) VALUES(?1,?2,?3,?4) ON CONFLICT(hash) DO UPDATE SET data=excluded.data,codec=excluded.codec",params![part.hash,stored.as_ref(),now_ms(),codec]).map_err(db_error)?;
                     }
                     validate_text(&bytes,&manifest)?;
                     let request = SaveRequest { id:uuid::Uuid::new_v4().to_string(),base_id:String::new(),key:key.clone(),mode:"chunks".into(),revision:1,manifest };
@@ -252,6 +263,7 @@ impl Store {
 
             // 2) Previous single-store Tauri DB format (prototype_heads + prototype_commits)
             if has_table("prototype_heads")? && has_table("prototype_commits")? && has_table("chunk_values")? && has_table("chunk_blobs")? {
+                let has_codec = has_column(&source_tx, "chunk_blobs", "codec")?;
                 let commits: Vec<Commit> = {
                     let mut stmt = source_tx
                         .prepare("SELECT c.metadata FROM prototype_heads h JOIN prototype_commits c ON c.id=h.id ORDER BY h.key")
@@ -287,16 +299,24 @@ impl Store {
                         bytes.extend_from_slice(inline.as_bytes());
                     }
                     for part in &manifest.chunks {
-                        let data: Vec<u8> = source_tx
-                            .query_row("SELECT data FROM chunk_blobs WHERE hash=?1", [&part.hash], |r| r.get(0))
-                            .map_err(db_error)?;
+                        let data: Vec<u8> = if has_codec {
+                            let (stored, codec): (Vec<u8>, i64) = source_tx
+                                .query_row("SELECT data,codec FROM chunk_blobs WHERE hash=?1", [&part.hash], |r| Ok((r.get(0)?, r.get(1)?)))
+                                .map_err(db_error)?;
+                            decode_blob(&stored, codec, part.bytes)?
+                        } else {
+                            source_tx
+                                .query_row("SELECT data FROM chunk_blobs WHERE hash=?1", [&part.hash], |r| r.get(0))
+                                .map_err(db_error)?
+                        };
                         if data.len() != part.bytes || hash(&data) != part.hash {
                             return Err("Source chunk SHA-256 mismatch".into());
                         }
                         bytes.extend_from_slice(&data);
+                        let (stored, codec) = encode_blob(&data);
                         tx.execute(
-                            "INSERT INTO chunk_blobs(hash,data,created_at) VALUES(?1,?2,?3) ON CONFLICT(hash) DO UPDATE SET data=excluded.data",
-                            params![part.hash, data, now_ms()],
+                            "INSERT INTO chunk_blobs(hash,data,created_at,codec) VALUES(?1,?2,?3,?4) ON CONFLICT(hash) DO UPDATE SET data=excluded.data,codec=excluded.codec",
+                            params![part.hash, stored.as_ref(), now_ms(), codec],
                         ).map_err(db_error)?;
                     }
                     validate_text(&bytes, &manifest)?;
@@ -331,5 +351,47 @@ impl Store {
 
             Err("기존 실행기에서 JSON 백업을 내보낸 뒤 불러와 주세요. 호환되는 SQLite 세이브를 찾지 못했습니다.".into())
         }).await
+    }
+
+    /// Lightweight read-only summary for launcher listings without keeping idle DBs open in memory.
+    pub async fn summarize_path(
+        path: &Path,
+        session_key_prefix: &str,
+    ) -> Result<(usize, usize, usize)> {
+        let db_path = path.join("storage.sqlite");
+        let prefix = session_key_prefix.to_owned();
+        tokio::task::spawn_blocking(move || -> Result<(usize, usize, usize)> {
+            if !db_path.is_file() {
+                return Ok((0, 0, 0));
+            }
+            let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(db_error)?;
+            conn.execute_batch(
+                "PRAGMA busy_timeout=5000; PRAGMA cache_size=-1000; PRAGMA query_only=ON;",
+            )
+            .map_err(db_error)?;
+            let mut stmt = conn
+                .prepare("SELECT c.metadata FROM prototype_heads h JOIN prototype_commits c ON c.id=h.id")
+                .map_err(db_error)?;
+            let mut rows = stmt.query([]).map_err(db_error)?;
+            let mut count = 0usize;
+            let mut session_count = 0usize;
+            let mut bytes = 0usize;
+            while let Some(row) = rows.next().map_err(db_error)? {
+                let raw: String = row.get(0).map_err(db_error)?;
+                let commit: Commit = serde_json::from_str(&raw).map_err(db_error)?;
+                if commit.request.mode == "chunks" && !commit.request.key.starts_with("__import_") {
+                    if commit.request.key.starts_with(&prefix) {
+                        session_count += 1;
+                    } else {
+                        count += 1;
+                    }
+                    bytes += commit.request.manifest.bytes;
+                }
+            }
+            Ok((count, session_count, bytes))
+        })
+        .await
+        .map_err(db_error)?
     }
 }

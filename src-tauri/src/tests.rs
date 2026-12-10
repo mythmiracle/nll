@@ -31,8 +31,10 @@ fn new_test_host(directory: &Path) -> Host {
     Host {
         directory: directory.to_owned(),
         stores: tokio::sync::Mutex::new(HashMap::new()),
+        store_order: Mutex::new(VecDeque::new()),
         active_store: RwLock::new(None),
         config: RwLock::new(Config::default()),
+        html_meta_cache: RwLock::new(HashMap::new()),
         game: RwLock::new(None),
         running_lock: RwLock::new(None),
         mcp: Arc::new(mcp::McpRuntime::new()),
@@ -252,8 +254,11 @@ async fn game_mount_rejects_traversal_and_serves_local_assets() {
     host.game = RwLock::new(Some(Game {
         root: mounted_root,
         entry: PathBuf::from("index.html"),
+        source_path: None,
+        rewritten_runtime: None,
+        unified_storage: false,
         token: "test".into(),
-        html: b"<html>synthetic</html>".to_vec(),
+        html: Mutex::new(Some(b"<html>synthetic</html>".to_vec())),
     }));
     for path in [
         "/__game__/test/%2e%2e/secret",
@@ -271,17 +276,17 @@ async fn game_mount_rejects_traversal_and_serves_local_assets() {
         .body(vec![])
         .unwrap();
     assert_eq!(
-        resource(&host, &request).unwrap().unwrap().0,
+        resource(&host, &request).unwrap().unwrap().body,
         b"window.synthetic=true"
     );
     let nested_req = tauri::http::Request::builder()
         .uri("http://tauri.localhost/__game__/test/sounds/sound-mod/audio-list.js?v=1796749045775")
         .body(vec![])
         .unwrap();
-    let (body, mime, status, _) = resource(&host, &nested_req).unwrap().unwrap();
-    assert_eq!(status, 200);
-    assert!(mime.contains("javascript"), "unexpected mime: {mime}");
-    assert_eq!(body, b"window.__audioList=['a.mp3'];");
+    let nested_res = resource(&host, &nested_req).unwrap().unwrap();
+    assert_eq!(nested_res.status, 200);
+    assert!(nested_res.mime.contains("javascript"), "unexpected mime: {}", nested_res.mime);
+    assert_eq!(nested_res.body, b"window.__audioList=['a.mp3'];");
 }
 
 #[tokio::test]
@@ -1267,4 +1272,425 @@ fn updater_verify_downloaded_file_checks_android_apk_magic_and_sha256() {
     tampered_bytes[10] ^= 0xFF;
     std::fs::write(&apk_path, &tampered_bytes).unwrap();
     assert!(updater::verify_downloaded_file(&apk_path, &manifest, &pubkeys, false, false, true).is_err());
+}
+
+fn build_upload_batch(chunks: &[&[u8]]) -> Vec<u8> {
+    let mut batch = (chunks.len() as u32).to_le_bytes().to_vec();
+    for data in chunks {
+        let digest_hex = hash(data);
+        for pair in digest_hex.as_bytes().chunks_exact(2) {
+            batch.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
+        }
+        batch.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        batch.extend_from_slice(data);
+    }
+    batch
+}
+
+#[tokio::test]
+async fn chunk_blob_compression_roundtrip_and_legacy_schema_migration() {
+    // 1) Legacy DB without `codec` column migrates transparently and remains readable
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_dir = dir.path().join("legacy_store");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_text = "legacy-raw-payload-".repeat(20);
+    let legacy_bytes = legacy_text.as_bytes();
+    let legacy_chunk_hash = hash(legacy_bytes);
+    let mut legacy_manifest = Manifest {
+        encoding: "utf8".into(),
+        chars: legacy_text.encode_utf16().count(),
+        bytes: legacy_bytes.len(),
+        chunks: vec![launcher_storage::Chunk {
+            hash: legacy_chunk_hash.clone(),
+            bytes: legacy_bytes.len(),
+        }],
+        inline: None,
+        root: String::new(),
+    };
+    legacy_manifest.root = legacy_manifest.expected_root();
+    let legacy_commit = Commit {
+        request: SaveRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            base_id: String::new(),
+            key: "legacy-key".into(),
+            mode: "chunks".into(),
+            revision: 1,
+            manifest: legacy_manifest.clone(),
+        },
+        verified: true,
+    };
+    {
+        let conn = rusqlite::Connection::open(legacy_dir.join("storage.sqlite")).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+             CREATE TABLE chunk_blobs(hash TEXT PRIMARY KEY,data BLOB NOT NULL,created_at INTEGER NOT NULL);
+             CREATE TABLE chunk_values(root TEXT PRIMARY KEY,manifest TEXT NOT NULL);
+             CREATE TABLE prototype_commits(id TEXT PRIMARY KEY,metadata TEXT NOT NULL,created_at INTEGER NOT NULL);
+             CREATE TABLE prototype_heads(key TEXT PRIMARY KEY,id TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk_blobs VALUES(?1,?2,100)",
+            rusqlite::params![legacy_chunk_hash, legacy_bytes],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk_values VALUES(?1,?2)",
+            rusqlite::params![
+                legacy_manifest.root,
+                serde_json::to_string(&legacy_manifest).unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO prototype_commits VALUES(?1,?2,100)",
+            rusqlite::params![
+                legacy_commit.request.id,
+                serde_json::to_string(&legacy_commit).unwrap()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO prototype_heads VALUES(?1,?2)",
+            rusqlite::params![
+                format!("chunks_{}", hash(b"legacy-key")),
+                legacy_commit.request.id
+            ],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(&legacy_dir).await.unwrap();
+    assert_eq!(store.read("chunks", "legacy-key").await.unwrap().1, legacy_bytes);
+
+    // 2) Repetitive large chunk compresses with codec=1; tiny chunk stays raw (codec=0)
+    let compressible = "{\"day\":42,\"log\":\"repeat-entry-\"}".repeat(512);
+    let comp_bytes = compressible.as_bytes();
+    let mut comp_manifest = Manifest {
+        encoding: "utf8".into(),
+        chars: compressible.encode_utf16().count(),
+        bytes: comp_bytes.len(),
+        chunks: vec![launcher_storage::Chunk {
+            hash: hash(comp_bytes),
+            bytes: comp_bytes.len(),
+        }],
+        inline: None,
+        root: String::new(),
+    };
+    comp_manifest.root = comp_manifest.expected_root();
+    let comp_req = SaveRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        base_id: String::new(),
+        key: "comp-key".into(),
+        mode: "chunks".into(),
+        revision: 1,
+        manifest: comp_manifest,
+    };
+    store.prepare(comp_req.clone()).await.unwrap();
+    store.upload(&comp_req.id, &build_upload_batch(&[comp_bytes])).await.unwrap();
+    store.commit(&comp_req.id, false).await.unwrap();
+
+    let tiny = b"tiny-chunk-bytes";
+    let mut tiny_manifest = Manifest {
+        encoding: "utf8".into(),
+        chars: tiny.len(),
+        bytes: tiny.len(),
+        chunks: vec![launcher_storage::Chunk {
+            hash: hash(tiny),
+            bytes: tiny.len(),
+        }],
+        inline: None,
+        root: String::new(),
+    };
+    tiny_manifest.root = tiny_manifest.expected_root();
+    let tiny_req = SaveRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        base_id: String::new(),
+        key: "tiny-key".into(),
+        mode: "chunks".into(),
+        revision: 1,
+        manifest: tiny_manifest,
+    };
+    store.prepare(tiny_req.clone()).await.unwrap();
+    store.upload(&tiny_req.id, &build_upload_batch(&[tiny])).await.unwrap();
+    store.commit(&tiny_req.id, false).await.unwrap();
+    store.checkpoint().await.unwrap();
+    drop(store);
+
+    {
+        let conn = rusqlite::Connection::open(legacy_dir.join("storage.sqlite")).unwrap();
+        let (stored_len, codec): (i64, i64) = conn
+            .query_row(
+                "SELECT length(data), codec FROM chunk_blobs WHERE hash=?1",
+                [hash(comp_bytes)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(codec, 1);
+        assert!((stored_len as usize) < comp_bytes.len() / 4);
+
+        let tiny_codec: i64 = conn
+            .query_row(
+                "SELECT codec FROM chunk_blobs WHERE hash=?1",
+                [hash(tiny)],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tiny_codec, 0);
+    }
+
+    let reopened = Store::open(&legacy_dir).await.unwrap();
+    assert_eq!(reopened.read("chunks", "comp-key").await.unwrap().1, comp_bytes);
+    assert_eq!(reopened.read("chunks", "tiny-key").await.unwrap().1, tiny);
+    reopened
+        .remove_many(vec![("comp-key".into(), comp_req.id)])
+        .await
+        .unwrap();
+    assert!(reopened.collect().await.unwrap()["removedBlobs"].as_u64().unwrap() >= 1);
+}
+
+#[tokio::test]
+async fn commit_reuses_uploaded_chunk_meta_across_utf8_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+
+    // Split a 4-byte emoji right across chunk 1 -> chunk 2 boundary
+    let prefix = "A".repeat(launcher_storage::MAX_CHUNK - 2);
+    let emoji = "😀".as_bytes(); // 4 UTF-8 bytes, 2 UTF-16 code units
+    let mut part1 = prefix.into_bytes();
+    part1.extend_from_slice(&emoji[..2]);
+    let mut part2 = emoji[2..].to_vec();
+    part2.extend_from_slice("한글-끝".as_bytes());
+
+    let mut combined = part1.clone();
+    combined.extend_from_slice(&part2);
+    let full_text = String::from_utf8(combined.clone()).unwrap();
+
+    let mut manifest = Manifest {
+        encoding: "utf8".into(),
+        chars: full_text.encode_utf16().count(),
+        bytes: combined.len(),
+        chunks: vec![
+            launcher_storage::Chunk {
+                hash: hash(&part1),
+                bytes: part1.len(),
+            },
+            launcher_storage::Chunk {
+                hash: hash(&part2),
+                bytes: part2.len(),
+            },
+        ],
+        inline: None,
+        root: String::new(),
+    };
+    manifest.root = manifest.expected_root();
+    let req = SaveRequest {
+        id: uuid::Uuid::new_v4().to_string(),
+        base_id: String::new(),
+        key: "utf8-split".into(),
+        mode: "chunks".into(),
+        revision: 1,
+        manifest,
+    };
+    store.prepare(req.clone()).await.unwrap();
+    store
+        .upload(&req.id, &build_upload_batch(&[&part1, &part2]))
+        .await
+        .unwrap();
+    let res = store.commit(&req.id, false).await.unwrap();
+    assert_eq!(res.new_chunks, 2);
+    drop(store);
+
+    let reopened = Store::open(dir.path()).await.unwrap();
+    assert_eq!(reopened.read("chunks", "utf8-split").await.unwrap().1, combined);
+}
+
+#[test]
+fn resource_static_assets_emit_cache_headers_etag_304_and_html_reloads_after_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let game_dir = dir.path().join("game");
+    std::fs::create_dir_all(&game_dir).unwrap();
+    let html_path = game_dir.join("index.html");
+    std::fs::write(&html_path, "<html><head><link rel=\"icon\" href=\"icon.png\"></head><body>v1</body></html>").unwrap();
+    std::fs::write(game_dir.join("asset.js"), "window.cached=1;").unwrap();
+    std::fs::write(game_dir.join("icon.png"), b"PNG-ICON-BYTES").unwrap();
+
+    let mounted_root = canonical_html_path(html_path.clone()).unwrap().parent().unwrap().to_owned();
+    let raw = std::fs::read(&html_path).unwrap();
+    let prepared = rewrite_game_html_raw(raw, None, false).unwrap();
+
+    let mut host = new_test_host(dir.path());
+    update_config(&host, |c| {
+        c.games.push(GameEntry {
+            id: "g_cache_test".into(),
+            name: "CacheGame".into(),
+            html_path: canonical_html_path(html_path.clone()).unwrap(),
+            managed_content_dir: None,
+            added_at: 1,
+            last_played_at: None,
+            audio_volume: None,
+            audio_muted: None,
+            zoom: None,
+            pinned: false,
+            note: None,
+            total_play_secs: 0,
+            custom_icon_path: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    host.game = RwLock::new(Some(Game {
+        root: mounted_root,
+        entry: PathBuf::from("index.html"),
+        source_path: Some(canonical_html_path(html_path.clone()).unwrap()),
+        rewritten_runtime: None,
+        unified_storage: false,
+        token: "tok1".into(),
+        html: Mutex::new(Some(prepared.clone())),
+    }));
+
+    // 1) Entry HTML is no-store, takes ownership on 1st read, and reloads cleanly on 2nd read
+    let entry_req = tauri::http::Request::builder()
+        .uri("http://tauri.localhost/__game__/tok1/index.html")
+        .body(vec![])
+        .unwrap();
+    let r1 = resource(&host, &entry_req).unwrap().unwrap();
+    assert_eq!(r1.cache_control, "no-store");
+    assert!(r1.etag.is_none());
+    assert_eq!(r1.body, prepared);
+    assert!(host.game.read().unwrap().as_ref().unwrap().html.lock().unwrap().is_none());
+    let r2 = resource(&host, &entry_req).unwrap().unwrap();
+    assert_eq!(r2.body, prepared);
+
+    // 2) Static asset gets private max-age=3600 + ETag and honors If-None-Match -> 304
+    let asset_req = tauri::http::Request::builder()
+        .uri("http://tauri.localhost/__game__/tok1/asset.js")
+        .body(vec![])
+        .unwrap();
+    let asset_res = resource(&host, &asset_req).unwrap().unwrap();
+    assert_eq!(asset_res.status, 200);
+    assert_eq!(asset_res.cache_control, "private, max-age=3600");
+    let etag = asset_res.etag.clone().expect("asset etag missing");
+    let asset_304_req = tauri::http::Request::builder()
+        .uri("http://tauri.localhost/__game__/tok1/asset.js")
+        .header("If-None-Match", etag.as_str())
+        .body(vec![])
+        .unwrap();
+    let asset_304 = resource(&host, &asset_304_req).unwrap().unwrap();
+    assert_eq!(asset_304.status, 304);
+    assert!(asset_304.body.is_empty());
+
+    // 3) Favicon supports ETag / 304 and metadata cache invalidates on file change
+    let fav_req = tauri::http::Request::builder()
+        .uri("http://tauri.localhost/__favicon__/g_cache_test")
+        .body(vec![])
+        .unwrap();
+    let fav_res = resource(&host, &fav_req).unwrap().unwrap();
+    assert_eq!(fav_res.status, 200);
+    assert_eq!(fav_res.cache_control, "private, max-age=300");
+    let fav_etag = fav_res.etag.clone().expect("favicon etag missing");
+    let fav_304_req = tauri::http::Request::builder()
+        .uri("http://tauri.localhost/__favicon__/g_cache_test")
+        .header("If-None-Match", fav_etag.as_str())
+        .body(vec![])
+        .unwrap();
+    assert_eq!(resource(&host, &fav_304_req).unwrap().unwrap().status, 304);
+
+    let m1 = inspect_html_metadata_cached(&host, &html_path);
+    assert!(m1.title.as_deref() == Some("index"));
+    std::fs::write(&html_path, "<html><head><title>UpdatedTitle-ExtraLen</title></head></html>").unwrap();
+    let m2 = inspect_html_metadata_cached(&host, &html_path);
+    assert_eq!(m2.title.as_deref(), Some("UpdatedTitle-ExtraLen"));
+}
+
+#[tokio::test]
+async fn snapshot_gzip_roundtrip_and_legacy_plain_json_compat() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).await.unwrap();
+    let snap_dir = dir.path().join("snapshots");
+
+    let save_val = "{\"chapter\":7,\"inventory\":\"item-abc-\"}".repeat(64);
+    put(&store, "save-main", &save_val).await;
+    let created = create_snapshot_in_dir(&snap_dir, &store, "manual", None, true)
+        .await
+        .unwrap();
+    assert_eq!(created["created"], true);
+    let snap_id = created["snapshot"]["id"].as_str().unwrap().to_owned();
+    let file_name = created["snapshot"]["fileName"].as_str().unwrap().to_owned();
+    assert!(file_name.ends_with(".json.gz"));
+
+    let disk_bytes = std::fs::read(snap_dir.join(&file_name)).unwrap();
+    assert_eq!(&disk_bytes[..2], &[0x1f, 0x8b]);
+
+    let restored_raw = read_snapshot_bundle_from_dir(&snap_dir, &snap_id).unwrap();
+    let restored: Value = serde_json::from_str(&restored_raw).unwrap();
+    assert_eq!(restored["localStorage"]["save-main"], save_val);
+
+    // Legacy plain-JSON snapshot remains readable
+    let plain_name = "snap_legacy_manual_000001.json";
+    let plain_json = r#"{"__nllBackupVersion":2,"exportedAt":1,"source":"nll-launcher","localStorage":{"old":"ok"},"sessionStorage":{},"indexedDB":[]}"#;
+    std::fs::write(snap_dir.join(plain_name), plain_json).unwrap();
+    let mut index = load_snapshot_index(&snap_dir);
+    index.snapshots.push(SnapshotMeta {
+        id: "snap_legacy_manual_000001".into(),
+        created_at: 1,
+        reason: "manual".into(),
+        fingerprint: "fp".into(),
+        byte_len: plain_json.len() as u64,
+        file_name: plain_name.into(),
+        entry_count: 1,
+        idb_count: 0,
+    });
+    atomic_file(&snap_dir.join("index.json"), &serde_json::to_vec(&index).unwrap()).unwrap();
+
+    let plain_restored = read_snapshot_bundle_from_dir(&snap_dir, "snap_legacy_manual_000001").unwrap();
+    assert_eq!(plain_restored, plain_json);
+}
+
+#[tokio::test]
+async fn store_pool_evicts_idle_stores_and_summary_does_not_pin_inactive_stores() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = new_test_host(dir.path());
+
+    let mut entries = Vec::new();
+    for i in 0..(MAX_OPEN_STORES + 2) {
+        let html = dir.path().join(format!("g{i}.html"));
+        std::fs::write(&html, format!("<title>Game {i}</title>")).unwrap();
+        let entry = add_game_entry(&host, html, Some(format!("Game {i}"))).await.unwrap();
+        let store = open_game_store(&host, &entry.id).await.unwrap();
+        put(&store, "save-main", &format!("{{\"g\":{i}}}")).await;
+        entries.push(entry);
+    }
+
+    {
+        let guard = host.stores.lock().await;
+        assert!(guard.len() <= MAX_OPEN_STORES);
+    }
+
+    // Activate game 0, then summarize every game after clearing non-active stores
+    activate_game_store(&host, &entries[0].id).await.unwrap();
+    {
+        let mut guard = host.stores.lock().await;
+        guard.retain(|id, _| id == &entries[0].id);
+    }
+    for entry in &entries {
+        let summary = build_game_summary(&host, entry).await.unwrap();
+        assert_eq!(summary["keyCount"], 1);
+    }
+    let guard = host.stores.lock().await;
+    assert_eq!(guard.len(), 1);
+    assert!(guard.contains_key(&entries[0].id));
+}
+
+#[test]
+fn rewrite_game_html_raw_fast_path_matches_standard_for_plain_html() {
+    for sample in [
+        "<!doctype html><html><head><title>X</title></head><body>ok</body></html>",
+        "<html><HEAD lang=\"ko\"><body>hi</body></html>",
+        "<body>no head tag</body>",
+    ] {
+        let fast = rewrite_game_html_raw(sample.as_bytes().to_vec(), None, false).unwrap();
+        let std_out = rewrite_game_html_bytes(sample, None, false).unwrap();
+        assert_eq!(fast, std_out);
+    }
 }

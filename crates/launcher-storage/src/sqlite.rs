@@ -1,9 +1,65 @@
 //! SQLite storage shared by the launcher and isolated test applications.
 mod launcher;
 use super::*;
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
+
+const BLOB_CODEC_RAW: i64 = 0;
+const BLOB_CODEC_ZLIB: i64 = 1;
+const MIN_COMPRESS_BYTES: usize = 256;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const SQLITE_TUNING_PRAGMAS: &str = "PRAGMA busy_timeout=5000; PRAGMA page_size=8192; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-12000; PRAGMA mmap_size=33554432; PRAGMA wal_autocheckpoint=2000; PRAGMA journal_size_limit=33554432;";
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const SQLITE_TUNING_PRAGMAS: &str = "PRAGMA busy_timeout=5000; PRAGMA page_size=8192; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-64000; PRAGMA mmap_size=268435456; PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=67108864;";
+
+fn encode_blob(raw: &[u8]) -> (Cow<'_, [u8]>, i64) {
+    if raw.len() < MIN_COMPRESS_BYTES {
+        return (Cow::Borrowed(raw), BLOB_CODEC_RAW);
+    }
+    let mut encoder = ZlibEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
+    if encoder.write_all(raw).is_ok()
+        && let Ok(compressed) = encoder.finish()
+        && compressed.len() + 16 < raw.len()
+    {
+        return (Cow::Owned(compressed), BLOB_CODEC_ZLIB);
+    }
+    (Cow::Borrowed(raw), BLOB_CODEC_RAW)
+}
+
+fn decode_blob(stored: &[u8], codec: i64, expected_len: usize) -> Result<Vec<u8>> {
+    match codec {
+        BLOB_CODEC_RAW => Ok(stored.to_vec()),
+        BLOB_CODEC_ZLIB => {
+            let mut decoder = ZlibDecoder::new(stored).take((expected_len as u64).saturating_add(1));
+            let mut out = Vec::with_capacity(expected_len.min(MAX_CHUNK));
+            decoder.read_to_end(&mut out).map_err(db_error)?;
+            if out.len() != expected_len {
+                return Err("Decompressed chunk length mismatch".into());
+            }
+            Ok(out)
+        }
+        _ => Err("Unsupported chunk blob codec".into()),
+    }
+}
+
+fn has_column(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = connection
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(db_error)?;
+    let mut rows = stmt.query([]).map_err(db_error)?;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let name: String = row.get(1).map_err(db_error)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 #[derive(Clone, Copy)]
 struct ChunkUtf8Summary {
@@ -156,7 +212,7 @@ impl Utf8ChunkValidator {
 struct Session {
     request: SaveRequest,
     missing: HashMap<String, usize>,
-    data: HashMap<String, Arc<[u8]>>,
+    data: HashMap<String, (Arc<[u8]>, ChunkMeta)>,
     started: Instant,
 }
 struct Inner {
@@ -204,11 +260,20 @@ impl Store {
         let inner = tokio::task::spawn_blocking(move || -> Result<Inner> {
             std::fs::create_dir_all(&path).map_err(db_error)?;
             let connection = Connection::open(path.join("storage.sqlite")).map_err(db_error)?;
-            connection.execute_batch("PRAGMA busy_timeout=5000; PRAGMA page_size=8192; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-64000; PRAGMA mmap_size=268435456; PRAGMA wal_autocheckpoint=4000; PRAGMA journal_size_limit=67108864;
-                CREATE TABLE IF NOT EXISTS chunk_blobs(hash TEXT PRIMARY KEY,data BLOB NOT NULL,created_at INTEGER NOT NULL);
+            connection
+                .execute_batch(&format!(
+                    "{SQLITE_TUNING_PRAGMAS}
+                CREATE TABLE IF NOT EXISTS chunk_blobs(hash TEXT PRIMARY KEY,data BLOB NOT NULL,created_at INTEGER NOT NULL,codec INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS chunk_values(root TEXT PRIMARY KEY,manifest TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS prototype_commits(id TEXT PRIMARY KEY,metadata TEXT NOT NULL,created_at INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS prototype_heads(key TEXT PRIMARY KEY,id TEXT NOT NULL);").map_err(db_error)?;
+                CREATE TABLE IF NOT EXISTS prototype_heads(key TEXT PRIMARY KEY,id TEXT NOT NULL);"
+                ))
+                .map_err(db_error)?;
+            if !has_column(&connection, "chunk_blobs", "codec")? {
+                connection
+                    .execute_batch("ALTER TABLE chunk_blobs ADD COLUMN codec INTEGER NOT NULL DEFAULT 0;")
+                    .map_err(db_error)?;
+            }
             let journal: String = connection.query_row("PRAGMA journal_mode", [], |r| r.get(0)).map_err(db_error)?;
             let synchronous: i64 = connection.query_row("PRAGMA synchronous", [], |r| r.get(0)).map_err(db_error)?;
             if journal != "wal" || synchronous != 1 { return Err("SQLite WAL/NORMAL was not applied".into()); }
@@ -286,11 +351,15 @@ impl Store {
             }
             let prepared = i.prepare(request.clone())?;
             if !prepared.already_committed && !prepared.missing.is_empty() {
+                let meta = ChunkMeta {
+                    bytes: bytes.len(),
+                    utf8: ChunkUtf8Summary::analyze(&bytes),
+                };
                 i.sessions
                     .get_mut(&request.id)
                     .ok_or("Upload not found")?
                     .data
-                    .insert(request.manifest.chunks[0].hash.clone(), bytes.into());
+                    .insert(request.manifest.chunks[0].hash.clone(), (bytes.into(), meta));
             }
             i.commit(&request.id, fail)
         })
@@ -404,7 +473,11 @@ impl Inner {
             if hash(data) != digest {
                 return Err("Chunk SHA-256 mismatch".into());
             }
-            parts.push((digest, Arc::<[u8]>::from(data)));
+            let meta = ChunkMeta {
+                bytes: data.len(),
+                utf8: ChunkUtf8Summary::analyze(data),
+            };
+            parts.push((digest, (Arc::<[u8]>::from(data), meta)));
         }
         if offset != bytes.len() {
             return Err("Trailing batch bytes".into());
@@ -413,7 +486,7 @@ impl Inner {
         if session.started.elapsed() >= SESSION_LIFETIME {
             return Err("Upload expired".into());
         }
-        for (digest, data) in &parts {
+        for (digest, (data, _)) in &parts {
             if session.missing.get(digest).copied() != Some(data.len()) {
                 return Err("Unexpected chunk".into());
             }
@@ -459,12 +532,13 @@ impl Inner {
         {
             let mut statement = tx
                 .prepare_cached(
-                    "INSERT OR IGNORE INTO chunk_blobs(hash,data,created_at) VALUES(?1,?2,?3)",
+                    "INSERT OR IGNORE INTO chunk_blobs(hash,data,created_at,codec) VALUES(?1,?2,?3,?4)",
                 )
                 .map_err(db_error)?;
-            for (digest, data) in &session.data {
+            for (digest, (data, _)) in &session.data {
+                let (stored, codec) = encode_blob(data.as_ref());
                 statement
-                    .execute(params![digest, data.as_ref(), now_ms()])
+                    .execute(params![digest, stored.as_ref(), now_ms(), codec])
                     .map_err(db_error)?;
             }
         }
@@ -477,7 +551,7 @@ impl Inner {
         let mut validator = check_text.then(Utf8ChunkValidator::new);
         {
             let mut statement = tx
-                .prepare_cached("SELECT data FROM chunk_blobs WHERE hash=?1")
+                .prepare_cached("SELECT data,codec FROM chunk_blobs WHERE hash=?1")
                 .map_err(db_error)?;
             for part in &request.manifest.chunks {
                 if let Some(meta) = self
@@ -493,9 +567,20 @@ impl Inner {
                     }
                     continue;
                 }
-                let data: Vec<u8> = statement
-                    .query_row([&part.hash], |r| r.get(0))
+                if let Some((_, meta)) = session.data.get(&part.hash) {
+                    if meta.bytes != part.bytes {
+                        return Err("Uploaded chunk length mismatch".into());
+                    }
+                    if let Some(v) = validator.as_mut() {
+                        v.push(&meta.utf8)?;
+                    }
+                    checked.insert(part.hash.clone(), *meta);
+                    continue;
+                }
+                let (stored, codec): (Vec<u8>, i64) = statement
+                    .query_row([&part.hash], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(db_error)?;
+                let data = decode_blob(&stored, codec, part.bytes)?;
                 if data.len() != part.bytes || hash(&data) != part.hash {
                     return Err("Stored chunk SHA-256 mismatch".into());
                 }
@@ -553,7 +638,7 @@ impl Inner {
         self.sessions.remove(id);
         Ok(CommitResult {
             commit,
-            uploaded_bytes: session.data.values().map(|v| v.len()).sum(),
+            uploaded_bytes: session.data.values().map(|(v, _)| v.len()).sum(),
             new_chunks: session.data.len(),
             verify_ms,
             write_ms,
@@ -574,12 +659,13 @@ impl Inner {
             let mut validator = (manifest.encoding == "utf8").then(Utf8ChunkValidator::new);
             let mut statement = self
                 .connection
-                .prepare_cached("SELECT data FROM chunk_blobs WHERE hash=?1")
+                .prepare_cached("SELECT data,codec FROM chunk_blobs WHERE hash=?1")
                 .map_err(db_error)?;
             for part in &manifest.chunks {
-                let data: Vec<u8> = statement
-                    .query_row([&part.hash], |r| r.get(0))
+                let (stored, codec): (Vec<u8>, i64) = statement
+                    .query_row([&part.hash], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(db_error)?;
+                let data = decode_blob(&stored, codec, part.bytes)?;
                 if data.len() != part.bytes || hash(&data) != part.hash {
                     return Err("Stored chunk SHA-256 mismatch".into());
                 }

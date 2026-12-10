@@ -1,13 +1,14 @@
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use launcher_storage::{Commit, CommitResult, Prepared, Result, SaveRequest, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::HashMap,
-    io::{Read, Seek, SeekFrom, Write},
+    collections::{HashMap, VecDeque},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -220,18 +221,35 @@ fn default_config_version() -> u32 {
     2
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_OPEN_STORES: usize = 2;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_OPEN_STORES: usize = 4;
+
 struct Game {
     root: PathBuf,
     entry: PathBuf,
+    source_path: Option<PathBuf>,
+    rewritten_runtime: Option<String>,
+    unified_storage: bool,
     token: String,
-    html: Vec<u8>,
+    html: Mutex<Option<Vec<u8>>>,
+}
+
+#[derive(Clone)]
+struct CachedHtmlMeta {
+    len: u64,
+    modified_nanos: u128,
+    meta: HtmlMeta,
 }
 
 struct Host {
     directory: PathBuf,
     stores: tokio::sync::Mutex<HashMap<String, Arc<Store>>>,
+    store_order: Mutex<VecDeque<String>>,
     active_store: RwLock<Option<(String, Arc<Store>)>>,
     config: RwLock<Config>,
+    html_meta_cache: RwLock<HashMap<PathBuf, CachedHtmlMeta>>,
     game: RwLock<Option<Game>>,
     running_lock: RwLock<Option<(String, std::fs::File)>>,
     mcp: Arc<mcp::McpRuntime>,
@@ -248,6 +266,7 @@ enum FaviconKind {
     None,
 }
 
+#[derive(Clone)]
 struct HtmlMeta {
     title: Option<String>,
     favicon: FaviconKind,
@@ -460,19 +479,65 @@ fn current_game_id(host: &Host) -> Result<String> {
         .ok_or_else(|| "선택된 게임이 없습니다.".to_owned())
 }
 
+fn touch_store_lru(host: &Host, game_id: &str) {
+    if let Ok(mut order) = host.store_order.lock() {
+        order.retain(|id| id != game_id);
+        order.push_back(game_id.to_owned());
+    }
+}
+
 async fn open_game_store(host: &Host, game_id: &str) -> Result<Arc<Store>> {
     if !valid_game_id(game_id) {
         return Err("Invalid game identifier".into());
     }
-    let mut guard = host.stores.lock().await;
-    if let Some(store) = guard.get(game_id) {
-        return Ok(store.clone());
+    let mut evicted: Vec<Arc<Store>> = Vec::new();
+    let result = {
+        let mut guard = host.stores.lock().await;
+        if let Some(store) = guard.get(game_id) {
+            touch_store_lru(host, game_id);
+            return Ok(store.clone());
+        }
+        let dir = game_store_dir(host, game_id)?;
+        std::fs::create_dir_all(&dir).map_err(error)?;
+        let store = Arc::new(Store::open(&dir).await?);
+        guard.insert(game_id.to_owned(), store.clone());
+        touch_store_lru(host, game_id);
+
+        if guard.len() > MAX_OPEN_STORES {
+            let active_id = host
+                .active_store
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(id, _)| id.clone()));
+            let locked_id = host
+                .running_lock
+                .read()
+                .ok()
+                .and_then(|g| g.as_ref().map(|(id, _)| id.clone()));
+            if let Ok(mut order) = host.store_order.lock() {
+                let mut idx = 0usize;
+                while guard.len() > MAX_OPEN_STORES && idx < order.len() {
+                    let candidate = &order[idx];
+                    if candidate == game_id
+                        || active_id.as_deref() == Some(candidate.as_str())
+                        || locked_id.as_deref() == Some(candidate.as_str())
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    let victim = order.remove(idx).unwrap();
+                    if let Some(s) = guard.remove(&victim) {
+                        evicted.push(s);
+                    }
+                }
+            }
+        }
+        store
+    };
+    for old in evicted {
+        let _ = old.checkpoint().await;
     }
-    let dir = game_store_dir(host, game_id)?;
-    std::fs::create_dir_all(&dir).map_err(error)?;
-    let store = Arc::new(Store::open(&dir).await?);
-    guard.insert(game_id.to_owned(), store.clone());
-    Ok(store)
+    Ok(result)
 }
 
 async fn activate_game_store(host: &Host, game_id: &str) -> Result<Arc<Store>> {
@@ -667,6 +732,51 @@ fn inspect_html_metadata(html_path: &Path) -> HtmlMeta {
     }
 }
 
+fn file_stamp(meta: &std::fs::Metadata) -> (u64, u128) {
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (meta.len(), modified)
+}
+
+fn inspect_html_metadata_cached(host: &Host, html_path: &Path) -> HtmlMeta {
+    let stamp = std::fs::metadata(html_path).ok().map(|m| file_stamp(&m));
+    if let Some((len, modified_nanos)) = stamp
+        && let Ok(cache) = host.html_meta_cache.read()
+        && let Some(cached) = cache.get(html_path)
+        && cached.len == len
+        && cached.modified_nanos == modified_nanos
+    {
+        let icon_ok = match &cached.meta.favicon {
+            FaviconKind::File(p) => p.is_file(),
+            _ => true,
+        };
+        if icon_ok {
+            return cached.meta.clone();
+        }
+    }
+    let meta = inspect_html_metadata(html_path);
+    if let Some((len, modified_nanos)) = stamp
+        && let Ok(mut cache) = host.html_meta_cache.write()
+    {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(
+            html_path.to_path_buf(),
+            CachedHtmlMeta {
+                len,
+                modified_nanos,
+                meta: meta.clone(),
+            },
+        );
+    }
+    meta
+}
+
 fn suggest_game_name(html_path: &Path) -> String {
     let meta = inspect_html_metadata(html_path);
     meta.title
@@ -739,7 +849,7 @@ async fn ensure_cli_game(host: &Host, path: PathBuf) -> Result<String> {
 async fn build_game_summary(host: &Host, entry: &GameEntry) -> Result<Value> {
     let exists = entry.html_path.is_file();
     let meta = if exists {
-        inspect_html_metadata(&entry.html_path)
+        inspect_html_metadata_cached(host, &entry.html_path)
     } else {
         HtmlMeta {
             title: None,
@@ -766,26 +876,29 @@ async fn build_game_summary(host: &Host, entry: &GameEntry) -> Result<Value> {
         meta.favicon_source
     };
 
-    let db_exists = game_store_dir(host, &entry.id)
-        .map(|d| d.join("storage.sqlite").is_file())
-        .unwrap_or(false);
+    let store_dir = game_store_dir(host, &entry.id)?;
+    let db_exists = store_dir.join("storage.sqlite").is_file();
     let (key_count, session_key_count, total_bytes) = if db_exists {
-        let store = open_game_store(host, &entry.id).await?;
-        let heads = store.list().await?;
-        let mut count = 0usize;
-        let mut session_count = 0usize;
-        let mut bytes = 0usize;
-        for h in heads {
-            if h.request.mode == "chunks" && !h.request.key.starts_with("__import_") {
-                if h.request.key.starts_with(SESSION_KEY_PREFIX) {
-                    session_count += 1;
-                } else {
-                    count += 1;
+        let open_store = host.stores.lock().await.get(&entry.id).cloned();
+        if let Some(store) = open_store {
+            let heads = store.list().await?;
+            let mut count = 0usize;
+            let mut session_count = 0usize;
+            let mut bytes = 0usize;
+            for h in heads {
+                if h.request.mode == "chunks" && !h.request.key.starts_with("__import_") {
+                    if h.request.key.starts_with(SESSION_KEY_PREFIX) {
+                        session_count += 1;
+                    } else {
+                        count += 1;
+                    }
+                    bytes += h.request.manifest.bytes;
                 }
-                bytes += h.request.manifest.bytes;
             }
+            (count, session_count, bytes)
+        } else {
+            Store::summarize_path(&store_dir, SESSION_KEY_PREFIX).await?
         }
-        (count, session_count, bytes)
     } else {
         (0, 0, 0)
     };
@@ -1255,6 +1368,9 @@ fn app_apply_managed_replace(
 fn replace_game_html(host: &Host, id: &str, path: PathBuf) -> Result<Value> {
     ensure_not_locked_elsewhere(host, id)?;
     let path = canonical_html_path(path)?;
+    if let Ok(mut cache) = host.html_meta_cache.write() {
+        cache.remove(&path);
+    }
     update_config(host, |config| {
         let entry = config
             .games
@@ -1400,6 +1516,9 @@ async fn app_remove_game(
     }
 
     let removed_store = host.stores.lock().await.remove(&id);
+    if let Ok(mut order) = host.store_order.lock() {
+        order.retain(|v| v != &id);
+    }
     if let Some(store) = removed_store {
         let _ = store.checkpoint().await;
         drop(store);
@@ -1704,6 +1823,41 @@ fn rewrite_game_html_bytes(
     Ok(out)
 }
 
+fn rewrite_game_html_raw(
+    mut bytes: Vec<u8>,
+    rewritten_runtime: Option<&str>,
+    unified_storage: bool,
+) -> Result<Vec<u8>> {
+    if !unified_storage {
+        let mut head_insert_pos = 0usize;
+        let mut head_search = 0usize;
+        while let Some(head_idx) = find_ascii_ci(&bytes, b"<head", head_search) {
+            let after = head_idx + 5;
+            if after < bytes.len()
+                && (bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_')
+            {
+                head_search = after;
+                continue;
+            }
+            if let Some(rel_gt) = bytes[after..].iter().position(|&b| b == b'>') {
+                head_insert_pos = after + rel_gt + 1;
+            }
+            break;
+        }
+        const TAG: &[u8] = b"<script src=\"/game-host.js\"></script>";
+        let tail_len = bytes.len() - head_insert_pos;
+        bytes.resize(bytes.len() + TAG.len(), 0);
+        bytes.copy_within(
+            head_insert_pos..head_insert_pos + tail_len,
+            head_insert_pos + TAG.len(),
+        );
+        bytes[head_insert_pos..head_insert_pos + TAG.len()].copy_from_slice(TAG);
+        return Ok(bytes);
+    }
+    let raw_html = String::from_utf8(bytes).map_err(error)?;
+    rewrite_game_html_bytes(&raw_html, rewritten_runtime, true)
+}
+
 #[tauri::command]
 fn app_game_runtime(host: tauri::State<Arc<Host>>) -> Result<Value> {
     let entry = current_game_entry(&host)?;
@@ -1724,30 +1878,31 @@ async fn app_prepare_game(
     let entry_game = current_game_entry(&host)?;
     ensure_not_locked_elsewhere(&host, &entry_game.id)?;
     let path = canonical_html_path(entry_game.html_path.clone())?;
-    let root = path.parent().ok_or("Game folder missing")?.to_owned();
+    let root = strip_windows_prefix(path.parent().ok_or("Game folder missing")?.to_owned());
     let entry = path.file_name().ok_or("Game filename missing")?.to_owned();
 
-    let prepared_bytes = match html {
+    let (prepared_bytes, source_path_for_game, runtime_for_game, unified_for_game) = match html {
         Some(raw) => {
             if raw.len() > MAX_GAME_HTML_BYTES {
                 return Err("Game HTML is too large".into());
             }
-            raw.into_bytes()
+            (raw.into_bytes(), None, None, false)
         }
         None => {
             let source_path = path.clone();
-            let runtime_copy = rewritten_runtime;
+            let runtime_copy = rewritten_runtime.clone();
             let unified = unified_storage.unwrap_or(false);
-            tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
                 let len = std::fs::metadata(&source_path).map_err(error)?.len();
                 if len > MAX_GAME_HTML_BYTES as u64 {
                     return Err("Game HTML is too large".into());
                 }
-                let raw_html = std::fs::read_to_string(&source_path).map_err(error)?;
-                rewrite_game_html_bytes(&raw_html, runtime_copy.as_deref(), unified)
+                let raw_bytes = std::fs::read(&source_path).map_err(error)?;
+                rewrite_game_html_raw(raw_bytes, runtime_copy.as_deref(), unified)
             })
             .await
-            .map_err(error)??
+            .map_err(error)??;
+            (bytes, Some(path), rewritten_runtime, unified)
         }
     };
 
@@ -1764,8 +1919,11 @@ async fn app_prepare_game(
     *host.game.write().map_err(error)? = Some(Game {
         root,
         entry: PathBuf::from(entry),
+        source_path: source_path_for_game,
+        rewritten_runtime: runtime_for_game,
+        unified_storage: unified_for_game,
         token,
-        html: prepared_bytes,
+        html: Mutex::new(Some(prepared_bytes)),
     });
 
     update_config(&host, |config| {
@@ -1925,61 +2083,112 @@ fn value_json(commit: &Commit, bytes: &[u8]) -> Result<String> {
     }
 }
 
-async fn build_export_bundle_json(store: &Store, indexed_db_json: Option<&str>) -> Result<Vec<u8>> {
-    let indexed_db_raw = match indexed_db_json {
-        Some(raw) if !raw.trim().is_empty() => {
-            let parsed: Value = serde_json::from_str(raw).map_err(error)?;
-            if !parsed.is_array() {
+fn validate_indexed_db_json(raw: Option<&str>) -> Result<(String, usize)> {
+    match raw {
+        Some(text) if !text.trim().is_empty() => {
+            let trimmed = text.trim();
+            let parsed: Value = serde_json::from_str(trimmed).map_err(error)?;
+            let Some(arr) = parsed.as_array() else {
                 return Err("Invalid IndexedDB export payload".into());
-            }
-            raw.trim().to_owned()
+            };
+            Ok((trimmed.to_owned(), arr.len()))
         }
-        _ => "[]".to_owned(),
-    };
+        _ => Ok(("[]".to_owned(), 0)),
+    }
+}
 
+async fn write_export_bundle_to_writer<W: Write>(
+    store: &Store,
+    validated_indexed_db_raw: &str,
+    writer: &mut W,
+) -> Result<()> {
     let heads = store.list().await?;
-    let mut local_entries = Vec::new();
-    let mut session_entries = Vec::new();
+    let mut local_keys = Vec::new();
+    let mut session_keys = Vec::new();
 
     for head in heads {
         if head.request.mode != "chunks" || head.request.key.starts_with("__import_") {
             continue;
         }
-        let (commit, bytes) = store.read("chunks", &head.request.key).await?;
-        let encoded_val = value_json(&commit, &bytes)?;
         if let Some(session_key) = head.request.key.strip_prefix(SESSION_KEY_PREFIX) {
-            session_entries.push((session_key.to_owned(), encoded_val));
+            let export_key = session_key.to_owned();
+            session_keys.push((head.request.key, export_key));
         } else {
-            local_entries.push((head.request.key, encoded_val));
+            local_keys.push((head.request.key.clone(), head.request.key));
         }
     }
 
-    let mut output = Vec::new();
-    let write_obj = |buf: &mut Vec<u8>, items: &[(String, String)]| -> Result<()> {
-        buf.push(b'{');
-        for (idx, (k, v)) in items.iter().enumerate() {
-            if idx > 0 {
-                buf.push(b',');
-            }
-            buf.extend_from_slice(serde_json::to_string(k).map_err(error)?.as_bytes());
-            buf.push(b':');
-            buf.extend_from_slice(v.as_bytes());
-        }
-        buf.push(b'}');
-        Ok(())
-    };
-
     let header = format!(
-        "{{\"__nllBackupVersion\":2,\"exportedAt\":{},\"source\":\"nll-launcher\",\"localStorage\":",
+        "{{\"__nllBackupVersion\":2,\"exportedAt\":{},\"source\":\"nll-launcher\",\"localStorage\":{{",
         now_secs() * 1000
     );
-    output.extend_from_slice(header.as_bytes());
-    write_obj(&mut output, &local_entries)?;
-    output.extend_from_slice(b",\"sessionStorage\":");
-    write_obj(&mut output, &session_entries)?;
-    output.extend_from_slice(b",\"indexedDB\":");
-    output.extend_from_slice(indexed_db_raw.as_bytes());
-    output.push(b'}');
+    writer.write_all(header.as_bytes()).map_err(error)?;
+    for (idx, (store_key, export_key)) in local_keys.iter().enumerate() {
+        if idx > 0 {
+            writer.write_all(b",").map_err(error)?;
+        }
+        let (commit, bytes) = store.read("chunks", store_key).await?;
+        let encoded_val = value_json(&commit, &bytes)?;
+        let encoded_key = serde_json::to_string(export_key).map_err(error)?;
+        writer.write_all(encoded_key.as_bytes()).map_err(error)?;
+        writer.write_all(b":").map_err(error)?;
+        writer.write_all(encoded_val.as_bytes()).map_err(error)?;
+    }
+    writer.write_all(b"},\"sessionStorage\":{").map_err(error)?;
+    for (idx, (store_key, export_key)) in session_keys.iter().enumerate() {
+        if idx > 0 {
+            writer.write_all(b",").map_err(error)?;
+        }
+        let (commit, bytes) = store.read("chunks", store_key).await?;
+        let encoded_val = value_json(&commit, &bytes)?;
+        let encoded_key = serde_json::to_string(export_key).map_err(error)?;
+        writer.write_all(encoded_key.as_bytes()).map_err(error)?;
+        writer.write_all(b":").map_err(error)?;
+        writer.write_all(encoded_val.as_bytes()).map_err(error)?;
+    }
+    writer.write_all(b"},\"indexedDB\":").map_err(error)?;
+    writer
+        .write_all(validated_indexed_db_raw.as_bytes())
+        .map_err(error)?;
+    writer.write_all(b"}").map_err(error)?;
+    writer.flush().map_err(error)?;
+    Ok(())
+}
+
+async fn write_export_bundle_atomic(
+    path: &Path,
+    store: &Store,
+    validated_indexed_db_raw: &str,
+    gzip: bool,
+) -> Result<u64> {
+    let parent = path.parent().ok_or("Missing destination folder")?;
+    std::fs::create_dir_all(parent).map_err(error)?;
+    let tmp = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+    let len = if gzip {
+        let mut encoder = GzEncoder::new(BufWriter::new(tmp), Compression::fast());
+        write_export_bundle_to_writer(store, validated_indexed_db_raw, &mut encoder).await?;
+        let buffered = encoder.finish().map_err(error)?;
+        let mut tmp = buffered.into_inner().map_err(|e| error(e.into_error()))?;
+        tmp.as_file_mut().sync_all().map_err(error)?;
+        let len = tmp.as_file().metadata().map_err(error)?.len();
+        tmp.persist(path).map_err(|e| error(e.error))?;
+        len
+    } else {
+        let mut buffered = BufWriter::new(tmp);
+        write_export_bundle_to_writer(store, validated_indexed_db_raw, &mut buffered).await?;
+        let mut tmp = buffered.into_inner().map_err(|e| error(e.into_error()))?;
+        tmp.as_file_mut().sync_all().map_err(error)?;
+        let len = tmp.as_file().metadata().map_err(error)?.len();
+        tmp.persist(path).map_err(|e| error(e.error))?;
+        len
+    };
+    Ok(len)
+}
+
+async fn build_export_bundle_json(store: &Store, indexed_db_json: Option<&str>) -> Result<Vec<u8>> {
+    let (validated_idb, _) = validate_indexed_db_json(indexed_db_json)?;
+    let mut output = Vec::new();
+    write_export_bundle_to_writer(store, &validated_idb, &mut output).await?;
     Ok(output)
 }
 
@@ -2025,17 +2234,17 @@ async fn app_export(
             return Ok(json!({ "cancelled": true }));
         };
         let path = file.into_path().map_err(error)?;
-        let output = build_export_bundle_json(&store, indexed_db_json.as_deref()).await?;
-        atomic_file(&path, &output)?;
+        let (validated_idb, _) = validate_indexed_db_json(indexed_db_json.as_deref())?;
+        write_export_bundle_atomic(&path, &store, &validated_idb, false).await?;
         Ok(json!({ "saved": true, "path": path }))
     }
     #[cfg(target_os = "android")]
     {
-        let output = build_export_bundle_json(&store, indexed_db_json.as_deref()).await?;
+        let (validated_idb, _) = validate_indexed_db_json(indexed_db_json.as_deref())?;
         let tmp_dir = host.directory.join("tmp");
         std::fs::create_dir_all(&tmp_dir).map_err(error)?;
         let tmp_path = tmp_dir.join(format!("export-{}.json", uuid::Uuid::new_v4().simple()));
-        atomic_file(&tmp_path, &output)?;
+        write_export_bundle_atomic(&tmp_path, &store, &validated_idb, false).await?;
         let src_str = tmp_path.to_string_lossy().into_owned();
         let handle = app.clone();
         let res = tokio::task::spawn_blocking(move || {
@@ -2072,7 +2281,11 @@ fn load_snapshot_index(dir: &Path) -> SnapshotIndex {
     }
 }
 
-fn compute_snapshot_fingerprint(heads: &[Commit], indexed_db_raw: &str) -> (String, usize, usize) {
+fn compute_snapshot_fingerprint(
+    heads: &[Commit],
+    indexed_db_raw: &str,
+    idb_count: usize,
+) -> (String, usize, usize) {
     let mut keys: Vec<(&str, &str, &str)> = heads
         .iter()
         .filter(|h| h.request.mode == "chunks" && !h.request.key.starts_with("__import_"))
@@ -2085,11 +2298,6 @@ fn compute_snapshot_fingerprint(heads: &[Commit], indexed_db_raw: &str) -> (Stri
         })
         .collect();
     keys.sort_unstable_by(|a, b| a.0.cmp(b.0));
-
-    let idb_count = serde_json::from_str::<Value>(indexed_db_raw)
-        .ok()
-        .and_then(|v| v.as_array().map(|a| a.len()))
-        .unwrap_or(0);
 
     let mut canonical = String::new();
     for (k, id, root) in &keys {
@@ -2119,19 +2327,10 @@ async fn create_snapshot_in_dir(
     ) {
         return Err("지원하지 않는 스냅샷 사유입니다.".into());
     }
-    let indexed_db_raw = match indexed_db_json {
-        Some(raw) if !raw.trim().is_empty() => {
-            let parsed: Value = serde_json::from_str(raw).map_err(error)?;
-            if !parsed.is_array() {
-                return Err("Invalid IndexedDB export payload".into());
-            }
-            raw.trim().to_owned()
-        }
-        _ => "[]".to_owned(),
-    };
+    let (indexed_db_raw, idb_count) = validate_indexed_db_json(indexed_db_json)?;
     let heads = store.list().await?;
     let (fingerprint, entry_count, idb_count) =
-        compute_snapshot_fingerprint(&heads, &indexed_db_raw);
+        compute_snapshot_fingerprint(&heads, &indexed_db_raw, idb_count);
 
     let mut index = load_snapshot_index(snap_dir);
     if reason == "pre-launch" && entry_count == 0 && idb_count == 0 && !force {
@@ -2141,7 +2340,6 @@ async fn create_snapshot_in_dir(
         return Ok(json!({ "created": false, "skipped": true, "reason": "unchanged" }));
     }
 
-    let bundle = build_export_bundle_json(store, Some(&indexed_db_raw)).await?;
     std::fs::create_dir_all(snap_dir).map_err(error)?;
     let snap_id = format!(
         "snap_{}_{}_{}",
@@ -2149,15 +2347,17 @@ async fn create_snapshot_in_dir(
         reason,
         &uuid::Uuid::new_v4().simple().to_string()[..6]
     );
-    let file_name = format!("{snap_id}.json");
-    atomic_file(&snap_dir.join(&file_name), &bundle)?;
+    let file_name = format!("{snap_id}.json.gz");
+    let byte_len =
+        write_export_bundle_atomic(&snap_dir.join(&file_name), store, &indexed_db_raw, true)
+            .await?;
 
     let meta = SnapshotMeta {
         id: snap_id,
         created_at: now_secs(),
         reason: reason.to_owned(),
         fingerprint: fingerprint.clone(),
-        byte_len: bundle.len() as u64,
+        byte_len,
         file_name,
         entry_count,
         idb_count,
@@ -2231,12 +2431,8 @@ fn app_list_snapshots(host: tauri::State<Arc<Host>>) -> Result<Vec<SnapshotMeta>
         .collect())
 }
 
-#[tauri::command]
-fn app_read_snapshot_bundle(snapshot_id: String, host: tauri::State<Arc<Host>>) -> Result<String> {
-    let game_id = current_game_id(&host)?;
-    ensure_not_locked_elsewhere(&host, &game_id)?;
-    let snap_dir = snapshots_dir(&host, &game_id)?;
-    let index = load_snapshot_index(&snap_dir);
+fn read_snapshot_bundle_from_dir(snap_dir: &Path, snapshot_id: &str) -> Result<String> {
+    let index = load_snapshot_index(snap_dir);
     let item = index
         .snapshots
         .into_iter()
@@ -2246,7 +2442,36 @@ fn app_read_snapshot_bundle(snapshot_id: String, host: tauri::State<Arc<Host>>) 
     if !path.is_file() {
         return Err("스냅샷 파일이 존재하지 않습니다.".into());
     }
-    std::fs::read_to_string(path).map_err(error)
+    let mut file = std::fs::File::open(&path).map_err(error)?;
+    let mut magic = [0u8; 2];
+    let read_magic = file.read(&mut magic).map_err(error)?;
+    file.seek(SeekFrom::Start(0)).map_err(error)?;
+    if read_magic == 2 && magic == [0x1f, 0x8b] {
+        let mut decoder = GzDecoder::new(file).take(MAX_GAME_HTML_BYTES as u64 + 1);
+        let mut bytes = Vec::new();
+        decoder.read_to_end(&mut bytes).map_err(error)?;
+        if bytes.len() > MAX_GAME_HTML_BYTES {
+            return Err("스냅샷 크기가 허용 한도를 초과했습니다.".into());
+        }
+        String::from_utf8(bytes).map_err(error)
+    } else {
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(error)?;
+        Ok(text)
+    }
+}
+
+#[tauri::command]
+async fn app_read_snapshot_bundle(
+    snapshot_id: String,
+    host: tauri::State<'_, Arc<Host>>,
+) -> Result<String> {
+    let game_id = current_game_id(&host)?;
+    ensure_not_locked_elsewhere(&host, &game_id)?;
+    let snap_dir = snapshots_dir(&host, &game_id)?;
+    tokio::task::spawn_blocking(move || read_snapshot_bundle_from_dir(&snap_dir, &snapshot_id))
+        .await
+        .map_err(error)?
 }
 
 #[tauri::command]
@@ -2411,15 +2636,21 @@ async fn build_library_export_bytes(
         _ => serde_json::Map::new(),
     };
 
-    let mut games_out = Vec::with_capacity(config.games.len());
-    for entry in &config.games {
+    let mut out = format!(
+        "{{\"__nllLibraryBackupVersion\":1,\"exportedAt\":{},\"games\":[",
+        now_secs() * 1000
+    )
+    .into_bytes();
+    for (idx, entry) in config.games.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
         let store = open_game_store(host, &entry.id).await?;
         let idb_str = idb_map
             .get(&entry.id)
             .and_then(|v| serde_json::to_string(v).ok());
-        let bundle_bytes = build_export_bundle_json(&store, idb_str.as_deref()).await?;
-        let bundle_val: Value = serde_json::from_slice(&bundle_bytes).map_err(error)?;
-        games_out.push(json!({
+        let (validated_idb, _) = validate_indexed_db_json(idb_str.as_deref())?;
+        let meta = json!({
             "id": entry.id,
             "name": entry.name,
             "htmlPath": entry.html_path,
@@ -2428,18 +2659,18 @@ async fn build_library_export_bytes(
             "audioVolume": entry.audio_volume,
             "audioMuted": entry.audio_muted,
             "zoom": entry.zoom,
-            "bundle": bundle_val,
-        }));
+        });
+        let mut meta_str = serde_json::to_string(&meta).map_err(error)?;
+        if meta_str.pop() != Some('}') {
+            return Err("Invalid library entry metadata".into());
+        }
+        out.extend_from_slice(meta_str.as_bytes());
+        out.extend_from_slice(b",\"bundle\":");
+        write_export_bundle_to_writer(&store, &validated_idb, &mut out).await?;
+        out.push(b'}');
     }
-    let payload = json!({
-        "__nllLibraryBackupVersion": 1,
-        "exportedAt": now_secs() * 1000,
-        "games": games_out,
-    });
-    Ok((
-        serde_json::to_vec(&payload).map_err(error)?,
-        config.games.len(),
-    ))
+    out.extend_from_slice(b"]}");
+    Ok((out, config.games.len()))
 }
 
 fn parse_library_bundle_bytes(bytes: &[u8]) -> Result<Value> {
@@ -3381,20 +3612,50 @@ async fn app_test_import_legacy(
     current_store(&host)?.import_legacy(&path).await
 }
 
+struct ResourceResponse {
+    body: Vec<u8>,
+    mime: String,
+    status: u16,
+    content_range: Option<String>,
+    cache_control: &'static str,
+    etag: Option<String>,
+}
+
+fn make_etag(meta: &std::fs::Metadata) -> String {
+    let (len, modified_nanos) = file_stamp(meta);
+    format!("\"{len:x}-{modified_nanos:x}\"")
+}
+
+fn if_none_match_matches(request: &tauri::http::Request<Vec<u8>>, etag: &str) -> bool {
+    let Some(header) = request
+        .headers()
+        .get("If-None-Match")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    header
+        .split(',')
+        .map(str::trim)
+        .any(|tag| tag == etag || tag == "*")
+}
+
 fn resource(
     host: &Host,
     request: &tauri::http::Request<Vec<u8>>,
-) -> Result<Option<(Vec<u8>, String, u16, Option<String>)>> {
+) -> Result<Option<ResourceResponse>> {
     let path = percent_encoding::percent_decode_str(request.uri().path())
         .decode_utf8()
         .map_err(error)?;
     if host.testing && path == "/__test_payload__.json" {
-        return Ok(Some((
-            std::fs::read(host.directory.join("payload.json")).map_err(error)?,
-            "application/json".into(),
-            200,
-            None,
-        )));
+        return Ok(Some(ResourceResponse {
+            body: std::fs::read(host.directory.join("payload.json")).map_err(error)?,
+            mime: "application/json".into(),
+            status: 200,
+            content_range: None,
+            cache_control: "no-store",
+            etag: None,
+        }));
     }
     if path == "/__value__" {
         let store = current_store(host)?;
@@ -3411,12 +3672,14 @@ fn resource(
             commit.request.revision,
             serde_json::to_string(&commit.request.id).map_err(error)?
         );
-        return Ok(Some((
-            json.into_bytes(),
-            "application/json".into(),
-            200,
-            None,
-        )));
+        return Ok(Some(ResourceResponse {
+            body: json.into_bytes(),
+            mime: "application/json".into(),
+            status: 200,
+            content_range: None,
+            cache_control: "no-store",
+            etag: None,
+        }));
     }
     if let Some(id) = path.strip_prefix("/__favicon__/") {
         if !valid_game_id(id) {
@@ -3430,29 +3693,44 @@ fn resource(
                 found.and_then(|g| g.custom_icon_path.clone()),
             )
         };
-        if let Some(icon_path) = custom_icon
+        let file_path = if let Some(icon_path) = custom_icon
             && icon_path.is_file()
         {
-            let mime = mime_guess::from_path(&icon_path)
-                .first_or_octet_stream()
-                .to_string();
-            let bytes = std::fs::read(&icon_path).map_err(error)?;
-            return Ok(Some((bytes, mime, 200, None)));
-        }
-        let Some(html_path) = html_path else {
-            return Err("Favicon target missing".into());
-        };
-        let meta = inspect_html_metadata(&html_path);
-        match meta.favicon {
-            FaviconKind::File(file_path) => {
-                let mime = mime_guess::from_path(&file_path)
-                    .first_or_octet_stream()
-                    .to_string();
-                let bytes = std::fs::read(&file_path).map_err(error)?;
-                return Ok(Some((bytes, mime, 200, None)));
+            icon_path
+        } else {
+            let Some(html_path) = html_path else {
+                return Err("Favicon target missing".into());
+            };
+            let meta = inspect_html_metadata_cached(host, &html_path);
+            match meta.favicon {
+                FaviconKind::File(file_path) => file_path,
+                _ => return Err("Favicon not found".into()),
             }
-            _ => return Err("Favicon not found".into()),
+        };
+        let mime = mime_guess::from_path(&file_path)
+            .first_or_octet_stream()
+            .to_string();
+        let meta = std::fs::metadata(&file_path).map_err(error)?;
+        let etag = make_etag(&meta);
+        if if_none_match_matches(request, &etag) {
+            return Ok(Some(ResourceResponse {
+                body: Vec::new(),
+                mime,
+                status: 304,
+                content_range: None,
+                cache_control: "private, max-age=300",
+                etag: Some(etag),
+            }));
         }
+        let bytes = std::fs::read(&file_path).map_err(error)?;
+        return Ok(Some(ResourceResponse {
+            body: bytes,
+            mime,
+            status: 200,
+            content_range: None,
+            cache_control: "private, max-age=300",
+            etag: Some(etag),
+        }));
     }
 
     let Some(relative) = path.strip_prefix("/__game__/") else {
@@ -3472,23 +3750,48 @@ fn resource(
         return Err("Invalid game path".into());
     }
     if relative == game.entry {
-        return Ok(Some((
-            game.html.clone(),
-            "text/html; charset=utf-8".into(),
-            200,
-            None,
-        )));
+        let html_bytes = {
+            let mut locked = game.html.lock().map_err(error)?;
+            if game.source_path.is_some() {
+                locked.take()
+            } else {
+                locked.clone()
+            }
+        };
+        let bytes = match html_bytes {
+            Some(bytes) => bytes,
+            None => {
+                let Some(src) = &game.source_path else {
+                    return Err("Game HTML unavailable".into());
+                };
+                let raw = std::fs::read(src).map_err(error)?;
+                rewrite_game_html_raw(
+                    raw,
+                    game.rewritten_runtime.as_deref(),
+                    game.unified_storage,
+                )?
+            }
+        };
+        return Ok(Some(ResourceResponse {
+            body: bytes,
+            mime: "text/html; charset=utf-8".into(),
+            status: 200,
+            content_range: None,
+            cache_control: "no-store",
+            etag: None,
+        }));
     }
-    let root = strip_windows_prefix(game.root.clone());
-    let target = strip_windows_prefix(root.join(relative).canonicalize().map_err(error)?);
-    if !target.starts_with(&root) || !target.is_file() {
+    let target = strip_windows_prefix(game.root.join(relative).canonicalize().map_err(error)?);
+    if !target.starts_with(&game.root) || !target.is_file() {
         return Err("Game asset outside selected folder".into());
     }
     let mime = mime_guess::from_path(&target)
         .first_or_octet_stream()
         .to_string();
     let mut file = std::fs::File::open(&target).map_err(error)?;
-    let size = file.metadata().map_err(error)?.len();
+    let meta = file.metadata().map_err(error)?;
+    let size = meta.len();
+    let etag = make_etag(&meta);
     if let Some(range) = request
         .headers()
         .get("Range")
@@ -3511,19 +3814,38 @@ fn resource(
         file.seek(SeekFrom::Start(start)).map_err(error)?;
         let mut bytes = vec![0; (end - start + 1) as usize];
         file.read_exact(&mut bytes).map_err(error)?;
-        return Ok(Some((
-            bytes,
+        return Ok(Some(ResourceResponse {
+            body: bytes,
             mime,
-            206,
-            Some(format!("bytes {start}-{end}/{size}")),
-        )));
+            status: 206,
+            content_range: Some(format!("bytes {start}-{end}/{size}")),
+            cache_control: "private, max-age=3600",
+            etag: Some(etag),
+        }));
+    }
+    if if_none_match_matches(request, &etag) {
+        return Ok(Some(ResourceResponse {
+            body: Vec::new(),
+            mime,
+            status: 304,
+            content_range: None,
+            cache_control: "private, max-age=3600",
+            etag: Some(etag),
+        }));
     }
     if size > MAX_GAME_HTML_BYTES as u64 {
         return Err("Asset is too large without a range request".into());
     }
     let mut bytes = Vec::with_capacity(size as usize);
     file.read_to_end(&mut bytes).map_err(error)?;
-    Ok(Some((bytes, mime, 200, None)))
+    Ok(Some(ResourceResponse {
+        body: bytes,
+        mime,
+        status: 200,
+        content_range: None,
+        cache_control: "private, max-age=3600",
+        etag: Some(etag),
+    }))
 }
 
 fn apply_resource_response(
@@ -3533,24 +3855,29 @@ fn apply_resource_response(
 ) {
     match resource(host, request) {
         Ok(None) => return,
-        Ok(Some((bytes, mime, status, range))) => {
-            *response.status_mut() = tauri::http::StatusCode::from_u16(status).unwrap();
+        Ok(Some(res)) => {
+            *response.status_mut() = tauri::http::StatusCode::from_u16(res.status).unwrap();
             response
                 .headers_mut()
-                .insert("Content-Type", mime.parse().unwrap());
+                .insert("Content-Type", res.mime.parse().unwrap());
             response
                 .headers_mut()
-                .insert("Cache-Control", "no-store".parse().unwrap());
+                .insert("Cache-Control", res.cache_control.parse().unwrap());
             response
                 .headers_mut()
                 .insert("Accept-Ranges", "bytes".parse().unwrap());
             response.headers_mut().remove("Content-Security-Policy");
-            if let Some(range) = range {
+            if let Some(etag) = res.etag {
+                response
+                    .headers_mut()
+                    .insert("ETag", etag.parse().unwrap());
+            }
+            if let Some(range) = res.content_range {
                 response
                     .headers_mut()
                     .insert("Content-Range", range.parse().unwrap());
             }
-            *response.body_mut() = Cow::Owned(bytes);
+            *response.body_mut() = Cow::Owned(res.body);
         }
         Err(e) => {
             *response.status_mut() = tauri::http::StatusCode::NOT_FOUND;
@@ -3759,8 +4086,10 @@ pub fn run() {
             let host = Arc::new(Host {
                 directory: directory.clone(),
                 stores: tokio::sync::Mutex::new(HashMap::new()),
+                store_order: Mutex::new(VecDeque::new()),
                 active_store: RwLock::new(None),
                 config: RwLock::new(config),
+                html_meta_cache: RwLock::new(HashMap::new()),
                 game: RwLock::new(None),
                 running_lock: RwLock::new(None),
                 mcp: Arc::new(mcp::McpRuntime::new()),
