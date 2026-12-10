@@ -306,20 +306,21 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
+          npm install --no-save @tauri-apps/cli@2
           npm run prepare:tauri
 
       - name: Initialize Tauri Android project and icons
         shell: bash
         run: |
           set -euo pipefail
-          npx --yes @tauri-apps/cli@2 android init --ci
-          npx --yes @tauri-apps/cli@2 icon tauri-web/assets/nll-icon.png
+          npx tauri android init --ci
+          npx tauri icon tauri-web/assets/nll-icon.png
 
       - name: Build Android arm64 release APK
         shell: bash
         run: |
           set -euo pipefail
-          npx --yes @tauri-apps/cli@2 android build --apk --target aarch64
+          npx tauri android build --apk --target aarch64
 
       - name: Sign APK and generate latest-android.json (ML-DSA-87 + RSA-4096-PSS)
         shell: bash
