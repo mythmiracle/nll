@@ -5,7 +5,7 @@
 
     <application>
         <provider
-            android:name="androidx.core.content.FileProvider"
+            android:name="io.nll.launcher.plugin.NllFileProvider"
             android:authorities="${applicationId}.nllfileprovider"
             android:exported="false"
             android:grantUriPermissions="true">
