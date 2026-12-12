@@ -140,7 +140,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --check scripts/bump-version.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test tests/storage-session.cjs tests/game-host-audio.cjs tests/mcp-agent.cjs tests/local-proxy.cjs
+          node --test tests/storage-session.cjs tests/game-host-audio.cjs tests/mcp-agent.cjs tests/local-proxy.cjs tests/ui-css.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/browser-storage-bundle.cjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
