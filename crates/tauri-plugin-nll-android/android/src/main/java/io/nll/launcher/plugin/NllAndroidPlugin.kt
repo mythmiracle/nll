@@ -2,16 +2,22 @@ package io.nll.launcher.plugin
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
+import android.view.View
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.ActivityResult
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -54,8 +60,9 @@ class PickBinaryArgs {
 }
 
 @InvokeArg
-class BackInterceptArgs {
+class AndroidUiArgs {
     var enabled: Boolean = false
+    var barStyle: String = "dark"
 }
 
 @InvokeArg
@@ -108,6 +115,8 @@ class NllAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             allowFileAccess = false
         }
         activity.runOnUiThread {
+            applyWebViewInsets()
+            applySystemBars("dark")
             if (backCallback == null && activity is AppCompatActivity) {
                 val cb = object : OnBackPressedCallback(true) {
                     override fun handleOnBackPressed() {
@@ -132,10 +141,59 @@ class NllAndroidPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
+    private val edgeToEdge = Build.VERSION.SDK_INT >= 35
+
+    private fun applyWebViewInsets() {
+        // Let the window fit content through Android 14. Only one layer owns the insets.
+        WindowCompat.setDecorFitsSystemWindows(activity.window, !edgeToEdge)
+        if (!edgeToEdge) return
+
+        // Wry sets the WebView as the activity content. Resize its viewport so
+        // fixed controls in both the launcher and the game stay touchable.
+        val content = activity.findViewById<View>(android.R.id.content) ?: return
+        val types = WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+        ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+            val safe = insets.getInsets(types)
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+
+            // Avoid duplicate safe-area spacing in WebView while passing through IME changes.
+            WindowInsetsCompat.Builder(insets)
+                .setInsets(types, Insets.NONE)
+                .build()
+        }
+        ViewCompat.requestApplyInsets(content)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBars(style: String) {
+        val window = activity.window
+        val color = when (style) {
+            "light" -> Color.WHITE
+            "game" -> Color.BLACK
+            else -> Color.rgb(8, 9, 10)
+        }
+        if (edgeToEdge) {
+            // The padded container paints behind transparent edge-to-edge bars.
+            activity.findViewById<View>(android.R.id.content)?.setBackgroundColor(color)
+        } else {
+            window.statusBarColor = color
+            window.navigationBarColor = color
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = style == "light"
+            isAppearanceLightNavigationBars = style == "light"
+        }
+    }
+
     @Command
-    fun setBackIntercept(invoke: Invoke) {
-        val args = invoke.parseArgs(BackInterceptArgs::class.java)
+    fun setAndroidUi(invoke: Invoke) {
+        val args = invoke.parseArgs(AndroidUiArgs::class.java)
         backInterceptEnabled = args.enabled
+        activity.runOnUiThread { applySystemBars(args.barStyle) }
         invoke.resolve(JSObject().apply { put("ok", true) })
     }
 

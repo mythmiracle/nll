@@ -116,7 +116,8 @@ struct PickBinaryArgs {
 #[cfg(target_os = "android")]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BackInterceptArgs {
+struct AndroidUiArgs {
+    bar_style: String,
     enabled: bool,
 }
 
@@ -233,18 +234,18 @@ impl<R: Runtime> NllAndroid<R> {
         }
     }
 
-    pub fn set_back_intercept(&self, enabled: bool) -> Result<(), String> {
+    pub fn set_android_ui(&self, enabled: bool, bar_style: String) -> Result<(), String> {
         #[cfg(target_os = "android")]
         {
             let _: serde_json::Value = self
                 .handle
-                .run_mobile_plugin("setBackIntercept", BackInterceptArgs { enabled })
+                .run_mobile_plugin("setAndroidUi", AndroidUiArgs { enabled, bar_style })
                 .map_err(|e| e.to_string())?;
             Ok(())
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = enabled;
+            let _ = (enabled, bar_style);
             Ok(())
         }
     }

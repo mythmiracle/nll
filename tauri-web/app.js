@@ -80,7 +80,7 @@
   let pendingDuplicatePick = null;
   let pendingZipChoice = null;
   let pendingBackupText = null;
-  let lastBackIntercept = null;
+  let lastAndroidUi = null;
   const isAndroid = () => Boolean(info?.isAndroid);
   const LAUNCHER_TITLE = 'NLL 실행기';
   const LAUNCHER_ICON_URL = 'vendor/nll-icon.png';
@@ -278,6 +278,7 @@
     if (info.config?.debugMode) debugUnlocked = true;
     if (info.config?.theme === 'light' || info.config?.theme === 'dark') {
       document.documentElement.dataset.theme = info.config.theme;
+      syncAndroidUi();
     }
     syncAudioPrefsForSelection();
     bridge.catalog = new Map(
@@ -572,7 +573,7 @@
     'modal-update',
   ];
 
-  function syncAndroidBackIntercept() {
+  function syncAndroidUi() {
     if (!isAndroid()) return;
     const anyModalOpen = ALL_MODAL_IDS.some(id => {
       const el = $(id);
@@ -581,9 +582,13 @@
     const menuOpen = Boolean($('game-menu') || $('game-confirm-modal'));
     const detailOpen = window.innerWidth < 768 && Boolean(selectedGame()) && mobileShowDetail;
     const enabled = Boolean(anyModalOpen || menuOpen || bridge.frame || detailOpen);
-    if (enabled === lastBackIntercept) return;
-    lastBackIntercept = enabled;
-    invoke('app_set_android_back_intercept', { enabled }).catch(() => {});
+    const barStyle = bridge.frame ? 'game' : document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+    const state = { enabled, barStyle };
+    if (lastAndroidUi?.enabled === enabled && lastAndroidUi.barStyle === barStyle) return;
+    lastAndroidUi = state;
+    invoke('app_set_android_ui', state).catch(() => {
+      if (lastAndroidUi === state) lastAndroidUi = null;
+    });
   }
 
   function applyPlatformUi() {
@@ -616,7 +621,7 @@
     for (const id of ALL_MODAL_IDS) {
       $(id)?.classList.add('hidden');
     }
-    syncAndroidBackIntercept();
+    syncAndroidUi();
   }
 
   function renderResponsive() {
@@ -629,7 +634,7 @@
       $('sidebar-panel').classList.toggle('hidden', hasGame && mobileShowDetail);
       $('detail-panel').classList.toggle('hidden', hasGame && !mobileShowDetail);
     }
-    syncAndroidBackIntercept();
+    syncAndroidUi();
   }
 
   function renderMcpUi() {
@@ -1114,6 +1119,7 @@
       bridge.suspended = true;
       bridge.frame?.remove();
       bridge.frame = null;
+      syncAndroidUi();
       bridge.autosaveStore = null;
       bridge.resumeAutosave = null;
       bridge.gameAudio = null;
@@ -1127,11 +1133,11 @@
       await refreshSnapshots();
       render();
       $('launcher-main-container').style.display = '';
-      syncAndroidBackIntercept();
+      syncAndroidUi();
     } finally {
       bridge.suspended = false;
       overlay(null);
-      syncAndroidBackIntercept();
+      syncAndroidUi();
     }
   }
   bridge.returnToLauncher = returnToLauncher;
@@ -1182,6 +1188,7 @@
       frame.allow = 'autoplay; fullscreen';
       frame.allowFullscreen = true;
       bridge.frame = frame;
+      syncAndroidUi();
       applyWindowChrome({
         title: g?.name || '게임',
         iconUrl: iconUrlForGame(g) || LAUNCHER_ICON_URL,
@@ -1196,12 +1203,12 @@
       });
       playStartedAt = Date.now();
       playGameId = g?.id || info?.activeGameId || null;
-      syncAndroidBackIntercept();
+      syncAndroidUi();
       return frame;
     } finally {
       launching = false;
       overlay(null);
-      syncAndroidBackIntercept();
+      syncAndroidUi();
     }
   }
   bridge.launchConfiguredGame = launch;
@@ -1245,7 +1252,7 @@
         bridge.frame.focus({ preventScroll: true });
       } catch (_) {}
     }
-    syncAndroidBackIntercept();
+    syncAndroidUi();
     return true;
   }
   bridge.closeMenu = () => closeGameMenu(true);
@@ -1559,7 +1566,7 @@
     menu.style.left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)) + 'px';
     menu.style.top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8)) + 'px';
     menu.focus({ preventScroll: true });
-    syncAndroidBackIntercept();
+    syncAndroidUi();
   };
 
   async function captureCurrentIdbJson(gameId) {
@@ -2087,6 +2094,7 @@
           closeAllModals();
           const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
           document.documentElement.dataset.theme = next;
+          syncAndroidUi();
           await invoke('app_set_preferences', { theme: next });
           await refresh();
         },
@@ -2890,6 +2898,7 @@
     action('btn-toggle-theme', async () => {
       const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
       document.documentElement.dataset.theme = next;
+      syncAndroidUi();
       await invoke('app_set_preferences', { theme: next });
       await refresh();
     });
@@ -3032,6 +3041,7 @@
     const toggleTheme = async () => {
       const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
       document.documentElement.dataset.theme = next;
+      syncAndroidUi();
       await invoke('app_set_preferences', { theme: next });
       await refresh();
       renderMcpUi();
@@ -3320,12 +3330,12 @@
       $(id).addEventListener('click', e => {
         if (e.target.id === id) {
           $(id).classList.add('hidden');
-          syncAndroidBackIntercept();
+          syncAndroidUi();
         }
       });
     }
     if (typeof MutationObserver === 'function') {
-      const modalObs = new MutationObserver(() => syncAndroidBackIntercept());
+      const modalObs = new MutationObserver(() => syncAndroidUi());
       for (const id of [...ALL_MODAL_IDS, 'modal-guide']) {
         const el = $(id);
         if (el) modalObs.observe(el, { attributes: true, attributeFilter: ['class'] });
@@ -3335,7 +3345,7 @@
       if (!isAndroid()) return;
       if (!$('modal-guide')?.classList.contains('hidden')) {
         dismissGuideModal();
-        syncAndroidBackIntercept();
+        syncAndroidUi();
         return;
       }
       const hasModal = ALL_MODAL_IDS.some(id => {
@@ -3350,7 +3360,7 @@
         const cancel = $('game-confirm-modal').querySelector('.game-confirm-cancel');
         if (cancel) cancel.click();
         else $('game-confirm-modal').remove();
-        syncAndroidBackIntercept();
+        syncAndroidUi();
         return;
       }
       if ($('game-menu')) {
@@ -3468,7 +3478,7 @@
     $('launcher-main-container').style.display = '';
     render();
     renderUpdateSettingsUi();
-    syncAndroidBackIntercept();
+    syncAndroidUi();
     overlay(null);
     restoreLauncherWindowChrome();
 

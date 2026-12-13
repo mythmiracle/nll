@@ -10,6 +10,31 @@ const CSS_SRC = fs.readFileSync(path.join(WEB_DIR, 'app.css'), 'utf8');
 const HTML_SRC = fs.readFileSync(path.join(WEB_DIR, 'launcher.html'), 'utf8');
 const JS_SRC = fs.readFileSync(path.join(WEB_DIR, 'app.js'), 'utf8');
 
+test('Android system bars follow the theme and game independently of back interception', () => {
+  const sync = JS_SRC.match(/  function syncAndroidUi\(\) \{[\s\S]*?\n  \}/)[0];
+  const calls = [];
+  const bridge = { frame: null };
+  const dataset = { theme: 'dark' };
+  const run = new Function('bridge', 'document', 'invoke', `
+    let lastAndroidUi = null;
+    const isAndroid = () => true, ALL_MODAL_IDS = [], window = { innerWidth: 800 };
+    const $ = id => id === 'modal-guide' ? { classList: { contains: () => false } } : null;
+    ${sync}
+    return syncAndroidUi;
+  `)(bridge, { documentElement: { dataset } }, async (name, state) => calls.push([name, state]));
+  run();
+  dataset.theme = 'light';
+  run();
+  bridge.frame = {};
+  run();
+  run();
+  bridge.frame = null;
+  run();
+  assert.deepEqual(calls, ['dark', 'light', 'game', 'light'].map(barStyle =>
+    ['app_set_android_ui', { enabled: true, barStyle }]
+  ));
+});
+
 function extractThemeBlock(css, theme) {
   const marker = `:root[data-theme="${theme}"]`;
   const start = css.indexOf(marker);

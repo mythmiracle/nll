@@ -1133,14 +1133,14 @@ async fn app_pick_backup_text(app: tauri::AppHandle) -> Result<Value> {
 }
 
 #[tauri::command]
-fn app_set_android_back_intercept(enabled: bool, app: tauri::AppHandle) -> Result<()> {
+fn app_set_android_ui(enabled: bool, bar_style: String, app: tauri::AppHandle) -> Result<()> {
     #[cfg(target_os = "android")]
     {
-        app.nll_android().set_back_intercept(enabled)
+        app.nll_android().set_android_ui(enabled, bar_style)
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (enabled, app);
+        let _ = (enabled, bar_style, app);
         Ok(())
     }
 }
@@ -3996,7 +3996,7 @@ pub fn run() {
             app_info,
             app_pick_add_game,
             app_pick_backup_text,
-            app_set_android_back_intercept,
+            app_set_android_ui,
             app_inspect_game_path,
             app_read_text_file_for_drop,
             app_add_game,
