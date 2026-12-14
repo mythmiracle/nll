@@ -68,6 +68,10 @@ jobs:
             echo "태그 버전($tagVer)과 프로젝트 버전($pkg)이 일치하지 않습니다. node scripts/bump-version.cjs $tagVer 실행 후 태그를 다시 생성하세요." >&2
             exit 1
           fi
+          if ! grep -q '[^[:space:]]' "docs/releases/$tagName.md"; then
+            echo "docs/releases/$tagName.md에 이번 버전의 사용자용 변경 이력을 작성하세요." >&2
+            exit 1
+          fi
 
           node -e "
             const p = require('./src-tauri/release-public-keys.json');
@@ -185,8 +189,7 @@ jobs:
 
           $downloadUrl = "https://github.com/$repo/releases/download/$tag/$exeName"
           $releaseUrl = "https://github.com/$repo/releases/tag/$tag"
-          $notesFile = Join-Path $outDir 'notes.txt'
-          "NLL 실행기 $tag 자동 빌드 릴리스" | Set-Content -LiteralPath $notesFile -Encoding utf8
+          $notesFile = Join-Path $PWD "docs/releases/$tag.md"
 
           $manifestOut = Join-Path $outDir 'latest.json'
           & cargo run --release --locked --manifest-path '.tmp/nll-private/crates/release-signer/Cargo.toml' -- sign `
@@ -204,8 +207,6 @@ jobs:
             --pubkeys 'src-tauri/release-public-keys.json' `
             --file $exeOut
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          Remove-Item -LiteralPath $notesFile -Force
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -373,8 +374,7 @@ jobs:
 
           downloadUrl="https://github.com/$repo/releases/download/$tag/$apkName"
           releaseUrl="https://github.com/$repo/releases/tag/$tag"
-          notesFile="$RUNNER_TEMP/android-notes.txt"
-          printf 'NLL 실행기 %s 자동 빌드 릴리스 (Android arm64-v8a)\n' "$tag" > "$notesFile"
+          notesFile="docs/releases/$tag.md"
 
           manifestOut="$outDir/latest-android.json"
           cargo run --release --locked --manifest-path '.tmp/nll-private/crates/release-signer/Cargo.toml' -- sign \
@@ -391,8 +391,6 @@ jobs:
             --pubkeys 'src-tauri/release-public-keys.json' \
             --file "$signedApk"
 
-          rm -f "$notesFile"
-
       - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -405,6 +403,12 @@ jobs:
     if: ${{ inputs.dry_run != true }}
     runs-on: ubuntu-latest
     steps:
+      - name: Check out versioned release notes
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
+
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
@@ -436,7 +440,7 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: NLL 실행기 ${{ needs.prepare.outputs.tag }}
-          generate_release_notes: true
+          body_path: docs/releases/${{ needs.prepare.outputs.tag }}.md
           files: |
             release-artifacts/nll-launcher-win-x64.exe
             release-artifacts/nll-launcher-v${{ needs.prepare.outputs.version }}-win-x64.zip

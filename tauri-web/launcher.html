@@ -592,6 +592,49 @@
     </div>
   </div>
 
+  <dialog id="game-guide" class="modal-card subtle-scroll" aria-labelledby="game-guide-title">
+    <header class="hairline-b">
+      <strong id="game-guide-title">게임 조작 안내</strong>
+      <button type="button" id="game-guide-close" class="btn-linear-ghost" aria-label="조작 안내 닫기">✕</button>
+    </header>
+    <div class="guide-content">
+      <div class="guide-desktop">
+        <svg class="guide-demo" viewBox="0 0 120 72" aria-hidden="true">
+          <rect x="39" y="5" width="42" height="62" rx="19"/>
+          <path class="guide-click" d="M61 6h1a18 18 0 0 1 18 18v8H61Z"/>
+          <path d="M39 33h42M60 5v28"/>
+          <rect x="57" y="16" width="6" height="11" rx="3" fill="var(--bg-surface)"/>
+          <path class="guide-rays" d="M84 9l5-5m0 13 7-2m-7 11 7 2"/>
+        </svg>
+        <h2>마우스 오른쪽 버튼을 눌러 보세요</h2>
+        <p>지금 우클릭하면 게임 메뉴가 열립니다.</p>
+      </div>
+      <div class="guide-android">
+        <svg class="guide-demo" viewBox="0 0 120 72" aria-hidden="true">
+          <rect x="5" y="4" width="110" height="64" rx="10"/>
+          <path d="M5 45h110"/>
+          <path class="guide-back" d="M35 51l-10 6 10 6Z"/>
+          <circle cx="60" cy="57" r="5"/><rect x="85" y="52" width="10" height="10" rx="1"/>
+          <g class="guide-swipe"><path d="M12 25h34m-7-7 7 7-7 7"/><circle cx="12" cy="25" r="4"/></g>
+        </svg>
+        <h2>뒤로가기로 게임 메뉴 열기</h2>
+        <p>지금 뒤로가기 버튼을 누르거나 화면 가장자리에서 안쪽으로 밀어 보세요.</p>
+      </div>
+      <ul>
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3Zm13 0q3 3 0 6m3-9q6 6 0 12"/></svg>볼륨 조절</li>
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>백업 저장</li>
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10A8 8 0 1 0 19 16M20 4v6h-6"/></svg>새로고침</li>
+        <li><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 5 3 12l7 7m-7-7h13q5 0 5 6"/></svg>실행기 복귀</li>
+      </ul>
+      <div class="guide-desktop guide-keys">
+        <div>전체화면 전환 <kbd>F11</kbd></div>
+        <div>화면 확대·축소 <kbd>Ctrl + (+ / −)</kbd></div>
+        <div>기본 배율 복원 <kbd>Ctrl + 0</kbd></div>
+      </div>
+      <button type="button" class="btn-linear-primary" id="game-guide-dismiss" autofocus>확인 · 게임으로</button>
+    </div>
+  </dialog>
+
   <!-- 모달: 최초 실행 사용 가이드 -->
   <div id="modal-guide" class="hidden fixed inset-0 z-50 bg-black/70 backdrop-blur-[2px] flex items-center justify-center p-4">
     <div class="modal-card max-w-lg w-full overflow-hidden">
@@ -599,7 +642,7 @@
         <span class="text-[13px] font-semibold">NLL 실행기 빠른 안내</span>
         <button id="btn-close-guide-x" type="button" class="btn-linear-ghost h-6 w-6 rounded flex items-center justify-center text-xs">✕</button>
       </div>
-      <div class="p-4 space-y-2.5 text-xs">
+      <div class="p-4 space-y-2.5 text-xs guide-desktop">
         <div class="p-3 rounded-lg hairline space-y-1" style="background: var(--bg-app);">
           <div class="font-semibold" style="color: var(--text-primary);">1. 드래그 앤 드롭으로 바로 추가 · 복원</div>
           <div class="leading-relaxed" style="color: var(--text-secondary);">실행기 창에 <code class="font-mono">.html</code> 게임 파일을 끌어다 놓으면 바로 추가되고, <code class="font-mono">.json</code> 백업 파일을 놓으면 선택된 게임에 즉시 복원됩니다.</div>
@@ -612,9 +655,14 @@
           <div class="font-semibold" style="color: var(--text-primary);">3. 게임별 완전 독립 세이브 &amp; 안전한 버전업</div>
           <div class="leading-relaxed" style="color: var(--text-secondary);">게임과 프로필마다 모든 저장공간이 분리되며, 새 버전이 나오면 <b>게임 설정 → HTML 변경</b>으로 기존 세이브를 그대로 이어갈 수 있습니다.</div>
         </div>
-        <div class="flex justify-end pt-1">
+      </div>
+      <div class="guide-android p-4 space-y-2.5 text-xs">
+        <div class="p-3 rounded-lg hairline"><b>1. 게임 추가</b><p>게임 추가에서 HTML 파일이나 게임 폴더를 압축한 ZIP 파일을 선택하세요.</p></div>
+        <div class="p-3 rounded-lg hairline"><b>2. 뒤로가기로 게임 메뉴 열기</b><p>뒤로가기 버튼이나 제스처로 메뉴를 열어 볼륨을 조절하거나 실행기로 돌아올 수 있어요.</p></div>
+        <div class="p-3 rounded-lg hairline"><b>3. 세이브를 유지하며 게임 업데이트</b><p>게임마다 세이브가 따로 저장돼요. 기존 세이브를 이어가려면 게임 설정에서 HTML / ZIP 변경을 선택하세요.</p></div>
+      </div>
+      <div class="flex justify-end px-4 pb-4">
           <button id="btn-close-guide" type="button" class="btn-linear-primary h-8 px-4 rounded-lg text-xs font-medium">확인 · 시작하기</button>
-        </div>
       </div>
     </div>
   </div>

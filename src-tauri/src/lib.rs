@@ -87,6 +87,8 @@ struct Config {
     #[serde(default)]
     onboarding_seen: bool,
     #[serde(default)]
+    in_game_guide_seen: bool,
+    #[serde(default)]
     advanced_mode: bool,
     #[serde(default = "default_true")]
     auto_check_updates: bool,
@@ -109,6 +111,7 @@ impl Default for Config {
             audio_muted: false,
             window_bounds: None,
             onboarding_seen: false,
+            in_game_guide_seen: false,
             advanced_mode: false,
             auto_check_updates: true,
             skipped_update_version: None,
@@ -974,6 +977,7 @@ async fn app_info(host: tauri::State<'_, Arc<Host>>) -> Result<Value> {
             "audioVolume": config.audio_volume.unwrap_or(100).min(100),
             "audioMuted": config.audio_muted,
             "onboardingSeen": config.onboarding_seen,
+            "inGameGuideSeen": config.in_game_guide_seen,
             "advancedMode": config.advanced_mode,
             "autoCheckUpdates": config.auto_check_updates,
             "skippedUpdateVersion": config.skipped_update_version,
@@ -1571,6 +1575,7 @@ fn app_set_preferences(
     audio_volume: Option<u8>,
     audio_muted: Option<bool>,
     onboarding_seen: Option<bool>,
+    in_game_guide_seen: Option<bool>,
     host: tauri::State<Arc<Host>>,
 ) -> Result<()> {
     update_config(&host, |config| {
@@ -1590,6 +1595,9 @@ fn app_set_preferences(
         }
         if let Some(seen) = onboarding_seen {
             config.onboarding_seen = seen;
+        }
+        if let Some(seen) = in_game_guide_seen {
+            config.in_game_guide_seen = seen;
         }
         Ok(())
     })
@@ -3462,6 +3470,20 @@ async fn app_download_and_apply_update(
     {
         updater::verify_manifest_signatures(&manifest, &keys)?;
         let _ = updater::validate_download_url(&manifest.download_url, false)?;
+        let permission_handle = app.clone();
+        let granted = tokio::task::spawn_blocking(move || {
+            permission_handle.nll_android().ensure_install_permission()
+        })
+        .await
+        .map_err(error)??;
+        if !granted {
+            return Ok(json!({
+                "androidInstaller": true,
+                "started": false,
+                "needsPermission": true,
+                "version": manifest.version
+            }));
+        }
         let cache_dir = app.path().app_cache_dir().map_err(error)?;
         let updates_dir = cache_dir.join("updates");
         std::fs::create_dir_all(&updates_dir).map_err(error)?;

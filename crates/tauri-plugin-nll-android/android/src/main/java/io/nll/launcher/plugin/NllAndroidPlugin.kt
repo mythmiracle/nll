@@ -515,6 +515,34 @@ class NllAndroidPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun ensureInstallPermission(invoke: Invoke) {
+        try {
+            if (activity.packageManager.canRequestPackageInstalls()) {
+                invoke.resolve(JSObject().apply { put("granted", true) })
+                return
+            }
+            val settings = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${activity.packageName}")
+            )
+            startActivityForResult(invoke, settings, "onInstallPermissionResult")
+        } catch (ex: Exception) {
+            invoke.reject(ex.message ?: "앱 설치 권한 설정을 열지 못했습니다.")
+        }
+    }
+
+    @ActivityCallback
+    fun onInstallPermissionResult(invoke: Invoke, result: ActivityResult) {
+        // Settings may return RESULT_CANCELED even when the switch was enabled.
+        try {
+            val granted = activity.packageManager.canRequestPackageInstalls()
+            invoke.resolve(JSObject().apply { put("granted", granted) })
+        } catch (ex: Exception) {
+            invoke.reject(ex.message ?: "앱 설치 권한을 확인하지 못했습니다.")
+        }
+    }
+
+    @Command
     fun installApk(invoke: Invoke) {
         val args = invoke.parseArgs(InstallApkArgs::class.java)
         val path = args.apkPath?.takeIf { it.isNotBlank() }
@@ -528,14 +556,8 @@ class NllAndroidPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
-                val permIntent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:${activity.packageName}")
-                ).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                activity.startActivity(permIntent)
+            // Permission may have been revoked during download.
+            if (!activity.packageManager.canRequestPackageInstalls()) {
                 invoke.resolve(JSObject().apply {
                     put("started", false)
                     put("needsPermission", true)

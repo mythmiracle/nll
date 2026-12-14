@@ -593,6 +593,7 @@
 
   function applyPlatformUi() {
     const android = isAndroid();
+    document.documentElement.dataset.platform = android ? 'android' : 'desktop';
     for (const id of [
       'row-create-shortcut',
       'row-open-game-folder',
@@ -1117,6 +1118,7 @@
       await recordPlayTime();
       await bridge.flushAll();
       bridge.suspended = true;
+      if ($('game-guide').open) $('game-guide').close();
       bridge.frame?.remove();
       bridge.frame = null;
       syncAndroidUi();
@@ -1203,6 +1205,7 @@
       });
       playStartedAt = Date.now();
       playGameId = g?.id || info?.activeGameId || null;
+      showGameGuide(true);
       syncAndroidUi();
       return frame;
     } finally {
@@ -1239,6 +1242,28 @@
     } finally {
       overlay(null);
     }
+  }
+
+  function showGameGuide(firstLaunch = false) {
+    const guide = $('game-guide');
+    if (!bridge.frame || guide.open) return;
+    if (firstLaunch && (info.testing || info.config.inGameGuideSeen || $('game-menu'))) return;
+    guide.showModal();
+    guide.scrollTop = 0;
+    $('game-guide-dismiss').focus({ preventScroll: true });
+  }
+
+  function dismissGameGuide(restoreFocus = true) {
+    const guide = $('game-guide');
+    if (!guide.open) return;
+    guide.close();
+    if (!info.config.inGameGuideSeen) {
+      info.config.inGameGuideSeen = true;
+      invoke('app_set_preferences', { inGameGuideSeen: true }).catch(err => {
+        console.warn('게임 조작 안내 설정 저장 실패', err);
+      });
+    }
+    if (restoreFocus) bridge.frame?.focus({ preventScroll: true });
   }
 
   function closeGameMenu(restoreFocus = false) {
@@ -1317,6 +1342,7 @@
   }
 
   bridge.openMenu = (x, y) => {
+    dismissGameGuide(false);
     closeGameMenu();
     const backdrop = document.createElement('div');
     backdrop.id = 'game-menu-backdrop';
@@ -1528,6 +1554,7 @@
         },
       ],
       ['이 게임 백업 저장', exportBackup],
+      ['조작 안내', showGameGuide],
       ...(!isAndroid()
         ? [[
             '게임 폴더 열기',
@@ -2119,6 +2146,7 @@
 
   async function close() {
     if (closing) return;
+    dismissGameGuide(false);
     closing = true;
     bridge.suspended = true;
     overlay('종료 전에 저장을 확인하는 중...');
@@ -2368,6 +2396,9 @@
     $('btn-update-close-x').disabled = true;
     try {
       await bridge.flushAll();
+      if (isAndroid()) {
+        $('update-progress-text').textContent = '앱 설치 권한을 확인하고 있습니다. 설정에서 허용하고 돌아오면 다운로드가 시작됩니다.';
+      }
       const applyRes = await invoke('app_download_and_apply_update', { manifest: pendingUpdateManifest });
       if (applyRes?.androidInstaller) {
         updateApplying = false;
@@ -2376,7 +2407,8 @@
         $('btn-update-later').disabled = false;
         $('btn-update-close-x').disabled = false;
         if (applyRes.needsPermission) {
-          const msg = '안드로이드 설정에서 이 앱의 "출처를 알 수 없는 앱 설치"를 허용한 뒤 다시 업데이트를 눌러 주세요.';
+          progWrap.classList.add('hidden');
+          const msg = '앱 설치 권한이 없어 업데이트를 중단했습니다. 다시 시도할 때 설정에서 이 앱의 설치 권한을 허용해 주세요.';
           errBox.textContent = msg;
           errBox.classList.remove('hidden');
           toast(msg, true);
@@ -2391,6 +2423,7 @@
       $('btn-update-skip').disabled = false;
       $('btn-update-later').disabled = false;
       $('btn-update-close-x').disabled = false;
+      if (isAndroid()) progWrap.classList.add('hidden');
       const msg = err?.message || String(err);
       errBox.textContent = msg;
       errBox.classList.remove('hidden');
@@ -3287,6 +3320,18 @@
     action('btn-open-guide', () => $('modal-guide').classList.remove('hidden'));
     action('btn-close-guide', dismissGuideModal);
     action('btn-close-guide-x', dismissGuideModal);
+    const gameGuide = $('game-guide');
+    $('game-guide-dismiss').onclick = $('game-guide-close').onclick = () => dismissGameGuide();
+    gameGuide.addEventListener('contextmenu', e => {
+      if (e.shiftKey || isAndroid()) return;
+      e.preventDefault();
+      bridge.openMenu(e.clientX, e.clientY);
+    });
+    gameGuide.addEventListener('cancel', e => {
+      e.preventDefault();
+      if (isAndroid()) bridge.openMenu(window.innerWidth / 2, window.innerHeight / 2);
+      else dismissGameGuide();
+    });
     action('btn-cmdk', () => {
       $('input-cmdk').value = '';
       renderCmdK();
@@ -3343,6 +3388,10 @@
     }
     window.addEventListener('nll-android-back', () => {
       if (!isAndroid()) return;
+      if (gameGuide.open) {
+        bridge.openMenu(window.innerWidth / 2, window.innerHeight / 2);
+        return;
+      }
       if (!$('modal-guide')?.classList.contains('hidden')) {
         dismissGuideModal();
         syncAndroidUi();
@@ -3421,6 +3470,7 @@
           return;
         }
       }
+      if (gameGuide.open) return;
       if (e.key === 'F11') {
         e.preventDefault();
         bridge.toggleFullscreen();

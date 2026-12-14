@@ -35,6 +35,77 @@ test('Android system bars follow the theme and game independently of back interc
   ));
 });
 
+test('Android update waits for permission, blocks repeat clicks and allows retry after denial', async () => {
+  const install = JS_SRC.match(/  async function installPendingUpdate\(\) \{[\s\S]*?\n  \}/)[0];
+  const elements = new Map();
+  const $ = id => {
+    if (!elements.has(id)) {
+      const classList = new Set();
+      classList.remove = classList.delete;
+      elements.set(id, { style: {}, classList });
+    }
+    return elements.get(id);
+  };
+  const calls = [];
+  const run = new Function('$', 'invoke', `
+    const pendingUpdateManifest = {}, bridge = { flushAll: async () => {} };
+    const isAndroid = () => true, toast = () => {};
+    let updateApplying = false;
+    ${install}
+    return installPendingUpdate;
+  `)($, () => new Promise(resolve => calls.push(resolve)));
+  const first = run();
+  await run();
+  assert.equal(calls.length, 1);
+  assert.equal($('btn-update-install').disabled, true);
+  assert.match($('update-progress-text').textContent, /설치 권한/);
+  calls[0]({ androidInstaller: true, needsPermission: true, started: false });
+  await first;
+  assert.equal($('btn-update-install').disabled, false);
+  assert.ok($('update-progress-wrap').classList.has('hidden'));
+  assert.match($('update-error-box').textContent, /권한/);
+  const retry = run();
+  await Promise.resolve();
+  calls[1]({ androidInstaller: true, needsPermission: false, started: true });
+  await retry;
+  assert.equal(calls.length, 2);
+  assert.ok($('update-error-box').classList.has('hidden'));
+  assert.match($('update-progress-text').textContent, /설치 창/);
+});
+
+test('game guide is independent of launcher onboarding, can reopen and saves once', () => {
+  const guide = {
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  };
+  const info = { config: { onboardingSeen: true } };
+  const writes = [];
+  let focused = false;
+  const bridge = { frame: { focus() { focused = true; } } };
+  const source = JS_SRC.slice(JS_SRC.indexOf('  function showGameGuide('), JS_SRC.indexOf('  function closeGameMenu('));
+  const { show, dismiss } = new Function('$', 'info', 'bridge', 'invoke', `
+    ${source}
+    return { show: showGameGuide, dismiss: dismissGameGuide };
+  `)(id => ({ 'game-guide': guide, 'game-guide-dismiss': { focus() {} } })[id],
+    info, bridge, async (name, data) => writes.push([name, data]));
+  show(true);
+  assert.equal(guide.open, true);
+  dismiss(false);
+  assert.equal(focused, false);
+  show(true);
+  assert.equal(guide.open, false);
+  show();
+  assert.equal(guide.open, true);
+  dismiss();
+  assert.equal(focused, true);
+  assert.deepEqual(writes, [['app_set_preferences', { inGameGuideSeen: true }]]);
+  info.testing = true;
+  info.config.inGameGuideSeen = false;
+  show(true);
+  assert.equal(guide.open, false);
+});
+
 function extractThemeBlock(css, theme) {
   const marker = `:root[data-theme="${theme}"]`;
   const start = css.indexOf(marker);

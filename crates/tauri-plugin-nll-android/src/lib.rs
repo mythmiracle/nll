@@ -292,6 +292,18 @@ impl<R: Runtime> NllAndroid<R> {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn ensure_install_permission(&self) -> Result<bool, String> {
+        #[derive(Deserialize)]
+        struct Permission {
+            granted: bool,
+        }
+        self.handle
+            .run_mobile_plugin::<Permission>("ensureInstallPermission", serde_json::json!({}))
+            .map(|permission| permission.granted)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn install_apk(&self, apk_path: &str) -> Result<InstallApkResult, String> {
         #[cfg(target_os = "android")]
         {
