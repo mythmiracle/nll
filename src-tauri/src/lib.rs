@@ -3359,7 +3359,19 @@ async fn app_check_update(
             },
         }
     };
-    serde_json::to_value(result).map_err(error)
+    update_check_response(&result, &keys)
+}
+
+fn update_check_response(
+    result: &updater::UpdateCheckResult,
+    keys: &updater::PublicKeyBundle,
+) -> Result<Value> {
+    let mut response = serde_json::to_value(result).map_err(error)?;
+    // Display only the local verification keys, never keys from the downloaded manifest.
+    if result.ok && result.available && result.manifest.is_some() {
+        response["verificationKeys"] = serde_json::to_value(keys).map_err(error)?;
+    }
+    Ok(response)
 }
 
 #[tauri::command]

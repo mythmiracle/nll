@@ -279,6 +279,106 @@ button:disabled {
   border-radius: 12px;
 }
 
+.update-card {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 2rem);
+}
+
+.update-card > :first-child {
+  flex-shrink: 0;
+}
+
+.update-body {
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+#update-modal-badge {
+  background: var(--ok-soft);
+  color: var(--ok);
+  white-space: nowrap;
+}
+
+#update-modal-badge[hidden] {
+  display: none;
+}
+
+#update-modal-badge:hover,
+#update-modal-badge[aria-expanded="true"] {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
+#update-verification {
+  position: absolute;
+  z-index: 1;
+  top: calc(100% - 6px);
+  right: 8px;
+  width: min(380px, calc(100% - 16px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+#update-verification textarea,
+.error-details pre {
+  display: block;
+  width: 100%;
+  margin: 6px 0 0;
+  padding: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  resize: none;
+  user-select: text;
+  color: var(--text-primary);
+  background: var(--bg-app);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+}
+
+#update-verification textarea {
+  height: calc(4.5em + 18px);
+}
+
+.error-details {
+  margin-top: 6px;
+  color: var(--text-secondary);
+}
+
+.error-details summary {
+  cursor: pointer;
+}
+
+.error-details pre {
+  max-height: 7rem;
+  overflow-y: auto;
+  margin-bottom: 6px;
+}
+
+@media (max-width: 480px) {
+  .update-body > .grid {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .update-body > .grid > :first-child {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+}
+
+@media (max-height: 540px) {
+  #update-release-notes {
+    max-height: none;
+    overflow-y: visible;
+  }
+}
+
 .subtle-scroll::-webkit-scrollbar {
   width: 6px;
   height: 6px;

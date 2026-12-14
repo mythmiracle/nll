@@ -64,6 +64,7 @@ test('Android update waits for permission, blocks repeat clicks and allows retry
   assert.equal($('btn-update-install').disabled, false);
   assert.ok($('update-progress-wrap').classList.has('hidden'));
   assert.match($('update-error-box').textContent, /권한/);
+  assert.equal($('btn-update-install').textContent, '다시 시도');
   const retry = run();
   await Promise.resolve();
   calls[1]({ androidInstaller: true, needsPermission: false, started: true });
@@ -71,6 +72,52 @@ test('Android update waits for permission, blocks repeat clicks and allows retry
   assert.equal(calls.length, 2);
   assert.ok($('update-error-box').classList.has('hidden'));
   assert.match($('update-progress-text').textContent, /설치 창/);
+});
+
+test('snapshot and profile names stay distinct from in-game saves', () => {
+  for (const label of [
+    '자동 스냅샷 (타임머신)', '지금 스냅샷', '아직 생성된 스냅샷이 없습니다.',
+    '새 세이브 프로필 추가', '빈 세이브로 새 프로필 만들기', '현재 세이브를 복제해서 분기 만들기',
+    '현재 세이브를 새 프로필에 복사합니다.', '프로필마다 세이브가 따로 저장됩니다.',
+  ]) assert.ok(HTML_SRC.includes(label), label);
+  assert.match(JS_SRC, /manual: '수동 스냅샷'/);
+  assert.doesNotMatch(HTML_SRC, /HTML (?:\/ ZIP )?변경|하이브리드|세이브 기록/);
+  assert.doesNotMatch(JS_SRC, /전체 백업 파일을 저장했습니다|하이브리드 서명/);
+});
+
+test('update details use the two verification keys outside the downloaded manifest', () => {
+  const source = JS_SRC.match(/  function setVerificationKeys\(keys\) \{[\s\S]*?\n  \}/)[0];
+  const elements = { 'update-ml-key': {}, 'update-rsa-key': {}, 'update-modal-badge': {} };
+  const setKeys = new Function('$', 'closeVerification', source + '\nreturn setVerificationKeys;')(
+    id => elements[id], () => {}
+  );
+  setKeys({ mlDsa87PublicKeyBase64: 'example-ml', rsa4096PublicKeyPem: 'example-rsa' });
+  assert.equal(elements['update-ml-key'].value, 'example-ml');
+  assert.equal(elements['update-rsa-key'].value, 'example-rsa');
+  assert.equal(elements['update-modal-badge'].hidden, false);
+  setKeys(null);
+  assert.equal(elements['update-ml-key'].value, '');
+  assert.equal(elements['update-rsa-key'].value, '');
+  assert.equal(elements['update-modal-badge'].hidden, true);
+  assert.match(JS_SRC, /setVerificationKeys\(res\.verificationKeys\)/);
+  assert.match(HTML_SRC, /공식 배포본 확인됨/);
+  assert.match(HTML_SRC, /ML-DSA-87 \+ RSA-4096-PSS 서명/);
+});
+
+test('update and backup failures give actionable summaries while keeping technical details separate', () => {
+  const functions = ['readableError', 'updateErrorText'].map(name => {
+    const start = JS_SRC.indexOf('  function ' + name + '(');
+    return JS_SRC.slice(start, JS_SRC.indexOf('\n  }', start) + 4);
+  });
+  const [backup, update] = new Function(functions.join('\n') + '\nreturn [readableError, updateErrorText];')();
+  assert.match(update('매니페스트 JSON 파싱 실패: unexpected token'), /업데이트 정보를 읽지/);
+  assert.match(update('ML-DSA-87 양자내성 서명 검증에 실패했습니다.'), /공식 업데이트/);
+  assert.match(update('다운로드된 파일의 SHA-256 무결성 검증에 실패했습니다.', true), /다운로드한 파일/);
+  assert.match(update('다운로드된 파일 크기가 서명된 매니페스트 크기와 다릅니다.', true), /다운로드한 파일/);
+  assert.match(backup('NLL v2 전체 백업 파일(__nllBackupVersion: 2)만 지원합니다.'), /다시 백업/);
+  assert.match(backup('sessionStorage 값이 문자열이 아닙니다: slot'), /백업 데이터를 읽지/);
+  assert.match(backup('지원하지 않는 백업 키: slot'), /백업 데이터를 읽지/);
+  assert.equal(backup('먼저 게임을 선택해 주세요.'), '먼저 게임을 선택해 주세요.');
 });
 
 test('game guide is independent of launcher onboarding, can reopen and saves once', () => {

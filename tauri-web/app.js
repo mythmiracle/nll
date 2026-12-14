@@ -120,11 +120,11 @@
   }
 
   function bytes(n) {
-    return n >= 1048576
-      ? (n / 1048576).toFixed(2) + ' MiB'
-      : n >= 1024
-        ? (n / 1024).toFixed(1) + ' KiB'
-        : n + ' B';
+    const debug = info?.config?.debugMode;
+    const unit = debug ? 1024 : 1000;
+    if (n >= unit * unit) return (n / (unit * unit)).toFixed(2) + (debug ? ' MiB' : ' MB');
+    if (n >= unit) return (n / unit).toFixed(1) + (debug ? ' KiB' : ' KB');
+    return n + ' B';
   }
 
   function baseName(p) {
@@ -148,10 +148,62 @@
     return hours > 0 ? `총 ${hours}시간 ${mins}분` : `총 ${mins}분`;
   }
 
-  function toast(text, failed = false) {
+  async function copyForUser(button, text) {
+    const label = button.textContent;
+    button.disabled = true;
+    try {
+      await navigator.clipboard.writeText(text);
+      button.textContent = '복사됨';
+    } catch {
+      button.textContent = '직접 선택해 주세요';
+    }
+    setTimeout(() => {
+      button.textContent = label;
+      button.disabled = false;
+    }, 1800);
+  }
+
+  function renderFeedback(target, message, detail) {
+    target.textContent = message;
+    if (!detail || detail === message) return;
+    const details = document.createElement('details');
+    details.className = 'error-details';
+    const summary = document.createElement('summary');
+    summary.textContent = '오류 상세 정보';
+    const original = document.createElement('pre');
+    original.className = 'subtle-scroll';
+    original.textContent = detail;
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'btn-linear-secondary px-2 py-1 rounded-md';
+    copy.textContent = '오류 내용 복사';
+    copy.onclick = () => copyForUser(copy, detail);
+    details.append(summary, original, copy);
+    target.append(details);
+  }
+
+  function readableError(raw) {
+    if (/__nllLibraryBackupVersion/.test(raw))
+      return '모든 게임의 백업 파일을 선택해 주세요. 게임 하나만 복원하려면 세이브 관리에서 백업 불러오기를 선택하세요.';
+    if (/__nllBackupVersion/.test(raw))
+      return '지원하지 않는 백업 형식입니다. 최신 백업 도구로 다시 백업해 주세요.';
+    if (/백업 (JSON|키|값|파서)|sessionStorage|localStorage|항목 형식이 올바르지|값이 문자열이 아닙니다/.test(raw))
+      return '백업 데이터를 읽지 못했습니다. 올바른 백업 파일인지 확인해 주세요.';
+    if (/^저장에 실패해 창을 유지합니다/.test(raw))
+      return '저장에 실패해 창을 열어 두었습니다. 종료 버튼으로 다시 시도해 주세요.';
+    if (/IndexedDB|SQLite|storage\.sqlite/i.test(raw))
+      return '세이브를 처리하지 못했습니다. 저장 공간을 확인한 뒤 다시 시도해 주세요.';
+    return raw;
+  }
+
+  function toast(text, failed = false, detail = '') {
+    if (failed && !detail) {
+      detail = String(text);
+      text = readableError(detail);
+    }
     const banner = $('status-banner');
     banner.classList.remove('hidden');
-    $('status-banner-text').textContent = text;
+    renderFeedback($('status-banner-text'), text, detail);
     banner.style.color = failed ? 'var(--err)' : 'var(--ok)';
     banner.style.borderColor = failed ? 'rgba(229,72,77,0.35)' : 'rgba(76,183,130,0.35)';
     if (bridge.frame) {
@@ -604,21 +656,10 @@
     ]) {
       $(id)?.classList.toggle('hidden', android);
     }
-    const replaceBtn = $('btn-replace-html');
-    if (replaceBtn) replaceBtn.textContent = android ? 'HTML / ZIP 변경...' : 'HTML 변경...';
-    const replaceDesc = $('replace-html-desc');
-    if (replaceDesc) {
-      replaceDesc.textContent = android
-        ? '새 버전의 HTML 파일 또는 게임 폴더 ZIP으로 연결을 교체합니다. 기존 세이브와 설정은 그대로 이어집니다.'
-        : '새 버전의 HTML 파일로 연결만 바꿉니다. 기존 세이브와 설정은 그대로 이어집니다.';
-    }
-    const installBtn = $('btn-update-install');
-    if (installBtn && !updateApplying) {
-      installBtn.textContent = android ? '지금 다운로드 및 업데이트' : '지금 업데이트 및 재시작';
-    }
   }
 
   function closeAllModals() {
+    closeVerification();
     for (const id of ALL_MODAL_IDS) {
       $(id)?.classList.add('hidden');
     }
@@ -893,10 +934,10 @@
     const summary = $('detail-user-summary');
     if (lockedElsewhere) {
       summary.style.color = 'var(--warn)';
-      summary.textContent = '다른 NLL 실행기 창에서 이 프로필을 실행 중입니다 · 세이브 충돌을 막기 위해 쓰기가 잠겨 있습니다';
+      summary.textContent = '다른 창에서 이 프로필을 실행 중이라 변경할 수 없습니다.';
     } else if (!g.exists) {
       summary.style.color = 'var(--err)';
-      summary.textContent = '연결된 게임 HTML 파일을 찾을 수 없습니다 · 게임 설정에서 다시 지정해 주세요';
+      summary.textContent = '게임 파일을 찾을 수 없습니다. 게임 설정에서 게임 파일 변경을 선택해 주세요.';
     } else {
       summary.style.color = 'var(--text-secondary)';
       const playedLabel = g.lastPlayedAt ? `최근 플레이: ${formatRelativeTime(g.lastPlayedAt)}` : '아직 플레이 기록 없음';
@@ -1005,7 +1046,7 @@
     switching = true;
     try {
       if (bridge.frame) await returnToLauncher();
-      overlay('저장 공간을 전환하는 중...');
+      overlay('게임을 전환하는 중...');
       await bridge.flushAll();
       await invoke('app_select_game', { id });
       await refresh();
@@ -1157,7 +1198,7 @@
     if (bridge.frame) return bridge.frame;
     if (launching) throw new Error('게임을 준비하고 있습니다.');
     launching = true;
-    overlay('게임과 독립 저장공간을 준비하는 중...');
+    overlay('게임을 준비하는 중...');
     try {
       await bridge.flushAll();
       if (bridge.session?.status().error) throw new Error(bridge.session.status().error);
@@ -1661,7 +1702,8 @@
         ? `${formatRelativeTime(s.createdAt)} · ${new Date(s.createdAt * 1000).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}`
         : '기록';
       const label = reasonLabels[s.reason] || s.reason;
-      const metaText = `${when} · ${s.entryCount}개${s.idbCount ? ` + IDB ${s.idbCount}개` : ''} · ${bytes(s.byteLen || 0)}`;
+      const counts = info?.config?.debugMode ? ` · ${s.entryCount}개 + IDB ${s.idbCount || 0}개` : '';
+      const metaText = `${when}${counts} · ${bytes(s.byteLen || 0)}`;
       row.innerHTML = `
         <div class="min-w-0 space-y-0.5">
           <div class="font-medium truncate">${esc(label)}</div>
@@ -1733,7 +1775,7 @@
 
   async function exportLibraryBackup() {
     if (bridge.frame) await returnToLauncher();
-    overlay('전체 라이브러리 세이브를 수집하는 중...');
+    overlay('모든 게임의 세이브를 모으는 중...');
     try {
       await bridge.flushAll();
       const idbMap = {};
@@ -1752,7 +1794,7 @@
       }
       const res = await invoke('app_export_library', { indexedDbMapJson: JSON.stringify(idbMap) });
       if (!res.cancelled) {
-        toast(`전체 라이브러리(${res.count}개 게임) 백업을 저장했습니다: ${res.path}`);
+        toast(`프로필 ${res.count}개의 세이브와 설정을 백업했습니다.` + (res.path && !isAndroid() ? ' ' + res.path : ''));
       }
     } finally {
       overlay(null);
@@ -1761,7 +1803,15 @@
 
   async function importLibraryBackup() {
     if (bridge.frame) await returnToLauncher();
-    const picked = await invoke('app_pick_library_bundle');
+    let picked;
+    try {
+      picked = await invoke('app_pick_library_bundle');
+    } catch (err) {
+      const raw = err?.message || String(err);
+      const message = readableError(raw);
+      toast(message === raw ? '백업을 열지 못했습니다. 모든 게임의 백업 파일인지 확인해 주세요.' : message, true, raw);
+      return;
+    }
     if (!picked || picked.cancelled) return;
     const entries = Array.isArray(picked.games) ? picked.games : [];
     if (!entries.length) {
@@ -1771,12 +1821,12 @@
     const prevActiveId = info?.activeGameId || null;
     let importedCount = 0;
     let skippedCount = 0;
-    overlay(`전체 라이브러리 복원 중 (0/${entries.length})...`);
+    overlay(`모든 게임을 복원하는 중 (0/${entries.length})...`);
     try {
       await bridge.flushAll();
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
-        overlay(`전체 라이브러리 복원 중 (${i + 1}/${entries.length})...`, entry.name || entry.id || '');
+        overlay(`모든 게임을 복원하는 중 (${i + 1}/${entries.length})...`, entry.name || entry.id || '');
         try {
           let target = (info?.games || []).find(g => g.id === entry.id);
           if (!target && entry.htmlPath) {
@@ -1818,7 +1868,7 @@
       await refresh();
       await createSession();
       render();
-      toast(`전체 라이브러리 복원 완료: ${importedCount}개 성공${skippedCount ? ` · ${skippedCount}개 건너뜀` : ''}`);
+      toast(`프로필 ${importedCount}개 복원 완료${skippedCount ? ` · ${skippedCount}개 건너뜀` : ''}`);
     } finally {
       overlay(null);
     }
@@ -1832,7 +1882,7 @@
       await bridge.flushAll();
       const indexedDbJson = await captureCurrentIdbJson(info.activeGameId);
       const result = await invoke('app_export', { indexedDbJson });
-      if (result.saved) toast('전체 백업 파일을 저장했습니다: ' + result.path);
+      if (result.saved) toast('이 게임의 세이브를 백업했습니다.' + (result.path && !isAndroid() ? ' ' + result.path : ''));
     } finally {
       bridge.suspended = false;
       bridge.resumeAutosave?.();
@@ -1865,7 +1915,7 @@
     }
 
     if (bridge.frame) await returnToLauncher();
-    overlay('백업을 검증하고 저장하는 중...');
+    overlay('백업을 불러오는 중...');
     if (!options?.skipPreImportSnapshot) {
       try {
         await createAutoSnapshot('pre-import', false);
@@ -1890,10 +1940,8 @@
       await refresh();
       await createSession();
       render();
-      const extraMsg = [];
-      if (bundle.indexedDB?.length) extraMsg.push(`IndexedDB ${bundle.indexedDB.length}개 복원`);
-      const suffix = extraMsg.length ? ` (${extraMsg.join(', ')})` : '';
-      toast(`${entries.length}개 항목을 복원했습니다.${suffix}`);
+      const counts = info.config?.debugMode ? ` (항목 ${entries.length}개 · IndexedDB ${bundle.indexedDB?.length || 0}개)` : '';
+      if (options.interactive !== false) toast('이 게임의 세이브를 복원했습니다.' + counts);
     } finally {
       bridge.suspended = false;
       overlay(null);
@@ -1932,7 +1980,7 @@
   }
 
   async function addManagedGameEntry(stagingDir, entryRel, name) {
-    overlay('새 게임과 독립 저장공간을 준비하는 중...');
+    overlay('새 게임을 준비하는 중...');
     try {
       await bridge.flushAll();
       await invoke('app_add_game', { stagingDir, entryRel, name });
@@ -1972,7 +2020,7 @@
       $('modal-duplicate').classList.remove('hidden');
       return;
     }
-    overlay('새 게임과 독립 저장공간을 준비하는 중...');
+    overlay('새 게임을 준비하는 중...');
     try {
       await bridge.flushAll();
       await invoke('app_add_game', { path: picked.path, name: picked.suggestedName });
@@ -2069,7 +2117,7 @@
         },
       },
       {
-        label: '전체 라이브러리 일괄 백업 내보내기',
+        label: '모든 게임 백업 내보내기',
         sub: '일괄',
         icon: null,
         action: () => {
@@ -2078,7 +2126,7 @@
         },
       },
       {
-        label: '전체 라이브러리 일괄 백업 가져오기',
+        label: '모든 게임 백업 가져오기',
         sub: '일괄',
         icon: null,
         action: () => {
@@ -2198,7 +2246,7 @@
       } else if (data.kind === 'json') {
         $('drop-overlay-title').textContent = hasActive ? '여기에 놓아 현재 게임에 백업 복원' : '먼저 게임을 선택하거나 추가해 주세요';
         $('drop-overlay-sub').textContent = hasActive
-          ? `'${selectedGame()?.name || '현재 게임'}' 저장공간에 백업 JSON을 복원합니다.`
+          ? `'${selectedGame()?.name || '현재 게임'}'에 백업 파일을 복원합니다.`
           : '백업 파일을 복원할 게임 프로필이 필요합니다.';
       } else {
         $('drop-overlay-title').textContent = '지원하지 않는 파일 형식';
@@ -2216,6 +2264,110 @@
     }
   });
 
+  // The keys are returned separately from the manifest by the native verifier.
+  let verificationPinned = false;
+  let verificationTimer;
+
+  function setVerificationKeys(keys) {
+    closeVerification();
+    $('update-ml-key').value = keys?.mlDsa87PublicKeyBase64 || '';
+    $('update-rsa-key').value = keys?.rsa4096PublicKeyPem || '';
+    $('update-modal-badge').hidden = !($('update-ml-key').value && $('update-rsa-key').value);
+  }
+
+  function fitVerification() {
+    const panel = $('update-verification');
+    if (panel.hidden) return;
+    const bottom = panel.closest('.update-card').getBoundingClientRect().bottom;
+    panel.style.maxHeight = Math.max(0, bottom - panel.getBoundingClientRect().top - 8) + 'px';
+  }
+
+  function closeVerification(restoreFocus = false) {
+    clearTimeout(verificationTimer);
+    verificationPinned = false;
+    const panel = $('update-verification');
+    if (panel.hidden) return false;
+    panel.hidden = true;
+    const badge = $('update-modal-badge');
+    badge.setAttribute('aria-expanded', 'false');
+    if (restoreFocus) badge.focus({ preventScroll: true });
+    return true;
+  }
+
+  function bindVerification() {
+    const badge = $('update-modal-badge');
+    const panel = $('update-verification');
+    const inside = target => badge.contains(target) || panel.contains(target);
+    const show = () => {
+      clearTimeout(verificationTimer);
+      if (!panel.hidden || badge.hidden) return;
+      panel.hidden = false;
+      panel.scrollTop = 0;
+      badge.setAttribute('aria-expanded', 'true');
+      fitVerification();
+    };
+    badge.addEventListener('click', () => {
+      if (verificationPinned) return closeVerification(true);
+      verificationPinned = true;
+      show();
+    });
+    for (const el of [badge, panel]) {
+      el.addEventListener('pointerenter', event => {
+        if (event.pointerType === 'mouse') show();
+      });
+      el.addEventListener('pointerleave', event => {
+        if (event.pointerType === 'mouse' && !verificationPinned) {
+          verificationTimer = setTimeout(() => closeVerification(), 180);
+        }
+      });
+    }
+    panel.addEventListener('focusin', () => {
+      clearTimeout(verificationTimer);
+      verificationPinned = true;
+    });
+    $('close-verification').onclick = () => closeVerification(true);
+    for (const button of panel.querySelectorAll('[data-copy-key]')) {
+      button.onclick = () => copyForUser(button, $(button.dataset.copyKey).value);
+    }
+    for (const event of ['pointerdown', 'focusin']) {
+      document.addEventListener(event, e => {
+        if (!panel.hidden && !inside(e.target)) closeVerification();
+      });
+    }
+    window.addEventListener('resize', fitVerification);
+  }
+
+  function updateErrorText(raw, installing) {
+    if (/공개키가 (아직 )?설정되지/.test(raw))
+      return '이 실행기에서는 자동 업데이트를 사용할 수 없습니다.';
+    if (/공개키|서명 알고리즘|서명 검증|서명 (Base64|길이)|ML-DSA|RSA-|허용되지 않은 다운로드|허용된 저장소|HTTPS만/.test(raw))
+      return '공식 업데이트인지 확인할 수 없어 업데이트를 중단했습니다.';
+    if (/SHA-256|무결성|다운로드.*(?:크기|유효한)|검증된 APK/.test(raw))
+      return '다운로드한 파일이 올바르지 않습니다. 다시 시도해 주세요.';
+    if (/매니페스트|업데이트 정보|버전 형식/.test(raw))
+      return '업데이트 정보를 읽지 못했습니다. 잠시 후 다시 시도해 주세요.';
+    if (/쓰기 권한/.test(raw))
+      return '실행기 폴더에 파일을 저장할 수 없습니다. 배포 페이지에서 새 버전을 직접 내려받아 주세요.';
+    if (/앱 설치 권한|설치 창/.test(raw))
+      return '설치 화면을 열지 못했습니다. 설정에서 이 실행기의 앱 설치 권한을 확인해 주세요.';
+    if (/HTTP \d+/.test(raw)) return '업데이트 서버가 요청을 처리하지 못했습니다. 잠시 후 다시 시도해 주세요.';
+    if (/연결 실패|연결에 실패|수신 실패|network|timed out/i.test(raw))
+      return '업데이트 서버에 연결하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.';
+    if (/재시작에 실패/.test(raw)) return '실행기를 다시 시작하지 못했습니다. 실행기를 닫고 다시 열어 주세요.';
+    return installing
+      ? '업데이트를 설치하지 못했습니다. 다시 시도해 주세요.'
+      : '새 버전을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.';
+  }
+
+  function showCheckError(raw) {
+    const message = updateErrorText(raw, false);
+    if (!$('modal-app-settings').classList.contains('hidden')) {
+      renderFeedback($('update-check-feedback'), message, raw);
+    } else {
+      toast(message, true, raw);
+    }
+  }
+
   function applyUpdateProgressUi(p) {
     const wrap = $('update-progress-wrap');
     if (wrap) wrap.classList.remove('hidden');
@@ -2223,10 +2375,10 @@
     if ($('update-progress-bar')) $('update-progress-bar').style.width = `${pct}%`;
     if ($('update-progress-pct')) $('update-progress-pct').textContent = `${pct}%`;
     const labels = {
-      connecting: '릴리스 서버에 연결하는 중...',
+      connecting: '업데이트를 준비하는 중...',
       downloading: `업데이트 다운로드 중 (${bytes(p?.downloaded || 0)} / ${bytes(p?.total || 0)})`,
-      verifying: 'ML-DSA-87 + RSA-4096-PSS · SHA-256 검증 중...',
-      applying: '세이브 안전 저장 및 실행 파일 교체 중...',
+      verifying: '다운로드한 파일을 확인하는 중...',
+      applying: '새 버전을 적용하는 중...',
     };
     if ($('update-progress-text')) {
       $('update-progress-text').textContent = labels[p?.phase] || '업데이트 처리 중...';
@@ -2254,12 +2406,13 @@
     const stEl = $('settings-updater-status');
     if (stEl) {
       if (!info.updaterConfigured) {
-        stEl.textContent = '서명 검증 공개키가 아직 설정되지 않았습니다. (로컬 개발 빌드)';
+        stEl.textContent = '이 실행기에서는 자동 업데이트를 사용할 수 없습니다.';
       } else if (pendingUpdateManifest) {
         stEl.textContent = `새 버전 v${pendingUpdateManifest.version}을 사용할 수 있습니다.`;
       } else {
-        stEl.textContent = 'ML-DSA-87 + RSA-4096-PSS 하이브리드 서명 검증 사용 중';
+        stEl.textContent = '';
       }
+      stEl.hidden = !stEl.textContent;
     }
     const swAuto = $('switch-auto-update');
     if (swAuto) {
@@ -2280,24 +2433,27 @@
     const banner = $('update-banner');
     const textEl = $('update-banner-text');
     if (!banner || !textEl || !manifest) return;
-    textEl.textContent = `새 버전 NLL v${manifest.version}이 출시되었습니다. (현재 v${info?.appVersion || '0.10.0'} · 하이브리드 서명 검증 완료)`;
+    textEl.textContent = `NLL 실행기 v${manifest.version}으로 업데이트할 수 있습니다.`;
     banner.classList.remove('hidden');
   }
 
   function openUpdateModal(manifest = pendingUpdateManifest) {
     if (!manifest) return;
+    closeVerification();
     pendingUpdateManifest = manifest;
     $('update-version-pair').textContent = `v${info?.appVersion || '0.10.0'} → v${manifest.version}`;
     $('update-asset-size').textContent = bytes(manifest.size || 0);
     $('update-published-at').textContent = String(manifest.publishedAt || '').slice(0, 10) || '-';
-    $('update-release-notes').textContent = (manifest.notes || '').trim() || '릴리스 노트가 제공되지 않았습니다.';
+    $('update-release-notes').textContent = (manifest.notes || '').trim() || '등록된 변경 사항이 없습니다.';
     $('update-progress-wrap').classList.add('hidden');
     $('update-error-box').classList.add('hidden');
     $('update-error-box').textContent = '';
+    $('btn-update-install').textContent = isAndroid() ? '지금 다운로드 및 업데이트' : '지금 업데이트 및 재시작';
     $('btn-update-install').disabled = updateApplying;
     $('btn-update-skip').disabled = updateApplying;
     $('btn-update-later').disabled = updateApplying;
     $('modal-update').classList.remove('hidden');
+    $('modal-update').querySelector('.update-body').scrollTop = 0;
   }
 
   async function checkForUpdates(manual = false) {
@@ -2311,29 +2467,22 @@
     }
     if (fb && manual) {
       fb.classList.remove('hidden');
-      fb.textContent = '최신 릴리스 확인 및 하이브리드 서명을 검증하는 중...';
+      fb.textContent = '새 버전을 확인하는 중...';
     }
     try {
       const res = await invoke('app_check_update', { manual });
       if (!res?.configured) {
-        if (fb && manual) {
-          fb.textContent = '서명 검증 공개키가 설정되지 않아 자동 업데이트 확인을 건너뛰었습니다.';
-        } else if (manual) {
-          toast('릴리스 서명 공개키가 아직 설정되지 않았습니다.', true);
-        }
+        if (manual) showCheckError(res?.error || '릴리스 서명 공개키가 아직 설정되지 않았습니다.');
         renderUpdateSettingsUi();
         return res;
       }
       if (!res.ok) {
-        if (manual) {
-          const msg = res.error || '업데이트 확인에 실패했습니다.';
-          if (fb) fb.textContent = msg;
-          toast(msg, true);
-        }
+        if (manual) showCheckError(res.error || '업데이트 확인에 실패했습니다.');
         return res;
       }
       if (res.available && res.manifest) {
         pendingUpdateManifest = res.manifest;
+        setVerificationKeys(res.verificationKeys);
         renderUpdateSettingsUi();
         if (manual || !res.skipped) {
           showUpdateBanner(res.manifest);
@@ -2342,11 +2491,10 @@
             openUpdateModal(res.manifest);
           }
         }
-        if (fb && manual) {
-          fb.textContent = `새 버전 v${res.manifest.version} 발견 (서명 검증 완료)`;
-        }
+        if (fb) fb.classList.add('hidden');
       } else {
         pendingUpdateManifest = null;
+        setVerificationKeys(null);
         $('update-banner')?.classList.add('hidden');
         renderUpdateSettingsUi();
         if (manual) {
@@ -2357,14 +2505,7 @@
       }
       return res;
     } catch (err) {
-      if (manual) {
-        const msg = err?.message || String(err);
-        if (fb) {
-          fb.classList.remove('hidden');
-          fb.textContent = msg;
-        }
-        toast(msg, true);
-      }
+      if (manual) showCheckError(err?.message || String(err));
       return null;
     } finally {
       updateChecking = false;
@@ -2390,7 +2531,9 @@
     $('update-progress-bar').style.width = '0%';
     $('update-progress-pct').textContent = '0%';
     $('update-progress-text').textContent = '세이브를 안전하게 저장하는 중...';
+    progWrap.scrollIntoView?.({ block: 'nearest' });
     $('btn-update-install').disabled = true;
+    $('btn-update-install').textContent = '업데이트 중...';
     $('btn-update-skip').disabled = true;
     $('btn-update-later').disabled = true;
     $('btn-update-close-x').disabled = true;
@@ -2407,14 +2550,16 @@
         $('btn-update-later').disabled = false;
         $('btn-update-close-x').disabled = false;
         if (applyRes.needsPermission) {
+          $('btn-update-install').textContent = '다시 시도';
           progWrap.classList.add('hidden');
           const msg = '앱 설치 권한이 없어 업데이트를 중단했습니다. 다시 시도할 때 설정에서 이 앱의 설치 권한을 허용해 주세요.';
           errBox.textContent = msg;
           errBox.classList.remove('hidden');
-          toast(msg, true);
+          errBox.scrollIntoView?.({ block: 'nearest' });
         } else {
+          $('btn-update-install').textContent = '지금 다운로드 및 업데이트';
           $('update-progress-text').textContent = '안드로이드 업데이트 설치 창을 열었습니다.';
-          toast('서명 검증 완료! 안드로이드 설치 창에서 업데이트를 완료해 주세요.');
+          toast('설치 화면에서 업데이트를 완료해 주세요.');
         }
       }
     } catch (err) {
@@ -2423,11 +2568,12 @@
       $('btn-update-skip').disabled = false;
       $('btn-update-later').disabled = false;
       $('btn-update-close-x').disabled = false;
-      if (isAndroid()) progWrap.classList.add('hidden');
-      const msg = err?.message || String(err);
-      errBox.textContent = msg;
+      $('btn-update-install').textContent = '다시 시도';
+      progWrap.classList.add('hidden');
+      const raw = err?.message || String(err);
+      renderFeedback(errBox, updateErrorText(raw, true), raw);
       errBox.classList.remove('hidden');
-      toast('업데이트 적용 실패: ' + msg, true);
+      errBox.scrollIntoView({ block: 'nearest' });
     }
   }
 
@@ -2861,7 +3007,7 @@
         activeTab = 'overview';
         mobileShowDetail = true;
         render();
-        toast('같은 HTML로 새 독립 세이브 프로필을 추가했습니다.');
+        toast('같은 게임에 새 세이브 프로필을 추가했습니다.');
       } finally {
         overlay(null);
       }
@@ -2953,7 +3099,7 @@
       }
       await refresh();
       render();
-      toast('게임 HTML 파일을 변경했습니다. 기존 세이브는 그대로 유지됩니다.');
+      toast('게임 파일을 변경했습니다. 기존 세이브는 그대로 유지됩니다.');
     });
 
     action('btn-create-snapshot', async () => {
@@ -3080,6 +3226,7 @@
       renderMcpUi();
     };
     action('btn-app-settings', openAppSettingsModal);
+    bindVerification();
     action('header-mcp-badge', openAppSettingsModal);
     action('header-update-badge', () => openUpdateModal());
     action('btn-update-banner-open', () => openUpdateModal());
@@ -3098,6 +3245,7 @@
       await invoke('app_set_update_preferences', { skippedUpdateVersion: ver });
       if (info?.config) info.config.skippedUpdateVersion = ver;
       pendingUpdateManifest = null;
+      setVerificationKeys(null);
       $('update-banner')?.classList.add('hidden');
       $('modal-update')?.classList.add('hidden');
       renderUpdateSettingsUi();
@@ -3130,7 +3278,7 @@
     action('switch-advanced-mode', async () => {
       const next = !info?.config?.advancedMode;
       await updateMcpCfg({ advancedMode: next });
-      toast(next ? '고급 기능(MCP)을 켰습니다.' : '고급 기능(MCP)을 숨겼습니다.');
+      toast(next ? '고급 설정을 표시합니다.' : '고급 설정을 숨겼습니다.');
     });
     action('btn-mcp-session-toggle', async () => {
       mcpStatus = await invoke('app_mcp_toggle_session', { active: !mcpStatus?.active });
@@ -3219,8 +3367,14 @@
       await createShortcutFlow(g.id, true);
     });
 
-    action('btn-export-library', exportLibraryBackup);
-    action('btn-import-library', importLibraryBackup);
+    action('btn-export-library', () => {
+      closeAllModals();
+      return exportLibraryBackup();
+    });
+    action('btn-import-library', () => {
+      closeAllModals();
+      return importLibraryBackup();
+    });
 
     action('btn-open-game-folder', async () => {
       const g = selectedGame();
@@ -3303,7 +3457,7 @@
         ? window.NllStorageBundle.consoleFullExportCommand()
         : "(()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(localStorage)],{type:'application/json'}));a.download='localstorage-backup.json';a.click()})()";
       await navigator.clipboard.writeText(cmd);
-      toast('브라우저 전체 백업 명령어(localStorage·sessionStorage·IndexedDB)를 복사했습니다.');
+      toast('브라우저 세이브 백업 명령어를 복사했습니다.');
     });
     action('btn-copy-restore-command', async () => {
       await navigator.clipboard.writeText(BrowserStorageRestore.consoleCommand());
@@ -3388,6 +3542,7 @@
     }
     window.addEventListener('nll-android-back', () => {
       if (!isAndroid()) return;
+      if (closeVerification(true)) return;
       if (gameGuide.open) {
         bridge.openMenu(window.innerWidth / 2, window.innerHeight / 2);
         return;
@@ -3504,6 +3659,10 @@
         return;
       }
       if (e.key === 'Escape') {
+        if (closeVerification(true)) {
+          e.preventDefault();
+          return;
+        }
         if (closeGameMenu(true)) {
           e.preventDefault();
           return;

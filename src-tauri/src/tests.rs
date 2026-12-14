@@ -1178,6 +1178,14 @@ async fn updater_hybrid_signatures_download_verify_and_atomic_replace() {
     .await;
     assert!(checked.ok && checked.available && !checked.skipped);
     assert_eq!(checked.remote_version.as_deref(), Some("0.11.0"));
+    let response = update_check_response(&checked, &pubkeys).unwrap();
+    let keys = &response["verificationKeys"];
+    assert_eq!(keys["mlDsa87PublicKeyBase64"], pubkeys.ml_dsa87_public_key_base64);
+    assert_eq!(keys["rsa4096PublicKeyPem"], pubkeys.rsa4096_public_key_pem);
+    assert!(response["manifest"].get("verificationKeys").is_none());
+    let mut rejected = checked.clone();
+    rejected.ok = false;
+    assert!(update_check_response(&rejected, &pubkeys).unwrap().get("verificationKeys").is_none());
 
     let skipped_res = updater::check_for_update_from_url(
         &format!("{base}/latest.json"),
